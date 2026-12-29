@@ -303,6 +303,7 @@ input[type="text"]:focus { border-color: var(--green); outline: none; box-shadow
 .style-card.selected { border-color: var(--gold); background: rgba(246, 196, 83, 0.08); }
 .style-card b { display: block; font-size: 13.5px; }
 .style-card small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; line-height: 1.4; }
+.style-card .style-focus { display: inline-block; margin-top: 8px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--line-2); color: var(--muted); font-size: 10.5px; font-weight: 600; }
 
 .difficulty-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .difficulty-card {
@@ -739,11 +740,8 @@ function roleKeyFor(pos) {
   return POSITIONS[pos] ? pos : (POSITION_ALIASES[pos] || 'CM');
 }
 
-const STYLES = {
-  sniper: { name: 'Хищник штрафной', desc: 'Больше голов, меньше пасов', goalK: 1.22, assistK: 0.82, growth: { shooting: 0.35, pace: 0.25, dribbling: 0.20, physical: 0.10, passing: 0.07, defending: 0.03 } },
-  creator: { name: 'Дирижёр', desc: 'Много обостряющих передач', goalK: 0.85, assistK: 1.38, growth: { passing: 0.35, dribbling: 0.25, shooting: 0.15, pace: 0.10, physical: 0.05, defending: 0.10 } },
-  engine: { name: 'Мотор команды', desc: 'Универсал, силён физически', goalK: 1.00, assistK: 1.02, growth: { physical: 0.30, pace: 0.20, defending: 0.18, passing: 0.15, dribbling: 0.10, shooting: 0.07 } },
-};
+// Стили игры привязаны к позиции: ниже — по три варианта на каждую позицию.
+// Старые ключи sniper/creator/engine поддерживаются через resolveStyleForPos().
 
 const ATTR_KEYS = ['pace', 'shooting', 'passing', 'dribbling', 'defending', 'physical'];
 const ATTR_LABEL = {
@@ -762,6 +760,120 @@ const ATTR_DESC = {
   defending: 'Отбор, перехваты и игра в обороне',
   physical: 'Сила, выносливость и борьба',
 };
+
+const STYLE_BONUS_LABEL = {
+  shot: 'Удар',
+  pass: 'Пас',
+  dribble: 'Дриблинг',
+  gk_pass: 'Короткий пас',
+  gk_clear: 'Вынос',
+  gk_throw: 'Бросок рукой',
+};
+
+function styleGrowth(pos, boosts) {
+  const base = (POSITIONS[pos] || POSITIONS.CM).weights;
+  const weights = {};
+  let total = 0;
+  for (const k of ATTR_KEYS) {
+    weights[k] = Math.max(0.01, (base[k] || 0) * 0.75 + (boosts[k] || 0));
+    total += weights[k];
+  }
+  for (const k of ATTR_KEYS) weights[k] = Math.round((weights[k] / total) * 100) / 100;
+  return weights;
+}
+
+function mkStyle(pos, key, name, desc, goalK, assistK, bonus, bonusValue, boosts) {
+  return { id: `${pos}_${key}`, pos, name, desc, goalK, assistK, bonus, bonusValue, growth: styleGrowth(pos, boosts) };
+}
+
+const POSITION_STYLES = {
+  GK: [
+    mkStyle('GK', 'wall', 'Страж ворот', 'Надёжно ловит удары и командует обороной', 0.85, 0.85, 'gk_clear', 3, { defending: 0.30, physical: 0.20, pace: 0.05 }),
+    mkStyle('GK', 'libero', 'Вратарь-либеро', 'Страхует защиту и начинает атаки коротким пасом', 0.95, 1.20, 'gk_pass', 3, { passing: 0.28, dribbling: 0.18, defending: 0.15, pace: 0.08 }),
+    mkStyle('GK', 'launch', 'Дальний ввод', 'Быстро переводит мяч в атаку дальним броском', 1.05, 1.45, 'gk_throw', 2, { passing: 0.25, physical: 0.20, dribbling: 0.12, pace: 0.05 }),
+  ],
+  CB: [
+    mkStyle('CB', 'wall', 'Крепость обороны', 'Выигрывает борьбу и надёжно разрушает атаки', 0.80, 0.85, 'dribble', 2, { defending: 0.32, physical: 0.22, pace: 0.05 }),
+    mkStyle('CB', 'play', 'Защитник-плеймейкер', 'Начинает атаки точным пасом из глубины', 0.80, 1.15, 'pass', 3, { passing: 0.28, dribbling: 0.16, defending: 0.18, pace: 0.06 }),
+    mkStyle('CB', 'air', 'Воздушный монстр', 'Доминирует в воздухе и опасен на стандартах', 1.25, 0.80, 'shot', 3, { shooting: 0.20, physical: 0.25, defending: 0.22, pace: 0.04 }),
+  ],
+  FB: [
+    mkStyle('FB', 'speed', 'Скоростной край', 'Убегает по бровке и обостряет дриблингом', 0.95, 1.15, 'dribble', 3, { pace: 0.30, dribbling: 0.24, physical: 0.08 }),
+    mkStyle('FB', 'pass', 'Фланговый подающий', 'Отдаёт точные передачи и прострелы с края', 0.85, 1.35, 'pass', 3, { passing: 0.30, dribbling: 0.20, pace: 0.16 }),
+    mkStyle('FB', 'dog', 'Цепной пёс', 'Душит соперника на фланге и играет жёстко', 0.80, 0.90, 'dribble', 2, { defending: 0.28, pace: 0.18, physical: 0.16 }),
+  ],
+  DM: [
+    mkStyle('DM', 'destroy', 'Разрушитель', 'Перехватывает, ломает атаки и страхует центр', 0.80, 0.90, 'dribble', 2, { defending: 0.34, physical: 0.22, pace: 0.05 }),
+    mkStyle('DM', 'regista', 'Глубинный плеймейкер', 'Начинает атаки длинным пасом из опорной зоны', 0.85, 1.35, 'pass', 3, { passing: 0.32, dribbling: 0.18, defending: 0.14 }),
+    mkStyle('DM', 'engine', 'Мотор центра', 'Работает на всех участках и подключается к атакам', 1.10, 1.05, 'shot', 2, { physical: 0.24, passing: 0.18, defending: 0.18, shooting: 0.12, pace: 0.06 }),
+  ],
+  CM: [
+    mkStyle('CM', 'creator', 'Дирижёр', 'Ведёт игру и раздаёт обостряющие передачи', 0.85, 1.35, 'pass', 3, { passing: 0.32, dribbling: 0.22, shooting: 0.12, pace: 0.05 }),
+    mkStyle('CM', 'engine', 'Мотор команды', 'Универсальный полузащитник с сильной физикой', 1.00, 1.05, 'dribble', 2, { physical: 0.26, pace: 0.14, defending: 0.14, passing: 0.10 }),
+    mkStyle('CM', 'attack', 'Центральный бомбардир', 'Подключается к штрафной и завершает атаки ударом', 1.25, 1.05, 'shot', 3, { shooting: 0.28, passing: 0.16, dribbling: 0.16, pace: 0.08 }),
+  ],
+  WM: [
+    mkStyle('WM', 'runner', 'Бегунок фланга', 'Обводит защитников за счёт скорости и дриблинга', 0.95, 1.25, 'dribble', 3, { pace: 0.30, dribbling: 0.26, physical: 0.06 }),
+    mkStyle('WM', 'wing', 'Фланговый подающий', 'Навешивает и отрезает передачи с бровки', 0.85, 1.35, 'pass', 3, { passing: 0.30, dribbling: 0.18, pace: 0.16 }),
+    mkStyle('WM', 'worker', 'Рабочий фланга', 'Много двигается, помогает обороне и бьёт из-за штрафной', 1.10, 1.00, 'shot', 2, { physical: 0.22, pace: 0.18, defending: 0.14, shooting: 0.10 }),
+  ],
+  AM: [
+    mkStyle('AM', 'play', 'Плеймейкер', 'Создаёт моменты и отдаёт голевые передачи', 0.90, 1.40, 'pass', 3, { passing: 0.32, dribbling: 0.22, shooting: 0.14 }),
+    mkStyle('AM', 'shadow', 'Тень форварда', 'Врывается в штрафную и завершает моменты', 1.25, 1.00, 'shot', 3, { shooting: 0.28, pace: 0.16, dribbling: 0.18 }),
+    mkStyle('AM', 'artist', 'Свободный художник', 'Обыгрывает один в один и импровизирует', 1.05, 1.20, 'dribble', 3, { dribbling: 0.30, passing: 0.18, pace: 0.14, shooting: 0.12 }),
+  ],
+  UM: [
+    mkStyle('UM', 'soldier', 'Универсальный солдат', 'Надёжно закрывает любую роль в полузащите', 1.00, 1.05, 'dribble', 2, { physical: 0.22, passing: 0.16, defending: 0.16, pace: 0.08 }),
+    mkStyle('UM', 'pass', 'Универсал-диспетчер', 'Связывает линии и точным пасом ускоряет игру', 0.90, 1.25, 'pass', 3, { passing: 0.28, dribbling: 0.18, defending: 0.12 }),
+    mkStyle('UM', 'score', 'Полузащитник-бомбардир', 'Чувствует момент для удара и часто забивает', 1.20, 1.00, 'shot', 3, { shooting: 0.28, passing: 0.16, pace: 0.14, physical: 0.08 }),
+  ],
+  W: [
+    mkStyle('W', 'speed', 'Скоростной вингер', 'Обыгрывает на скорости и обостряет с фланга', 1.05, 1.20, 'dribble', 3, { pace: 0.32, dribbling: 0.26, shooting: 0.10 }),
+    mkStyle('W', 'assist', 'Ассистент фланга', 'Отдаёт результативные передачи и подаёт в штрафную', 0.85, 1.40, 'pass', 3, { passing: 0.30, dribbling: 0.22, pace: 0.14 }),
+    mkStyle('W', 'inside', 'Инвертированный вингер', 'Смещается в центр и завершает атаки ударом', 1.25, 1.10, 'shot', 3, { shooting: 0.28, dribbling: 0.20, pace: 0.18 }),
+  ],
+  ST: [
+    mkStyle('ST', 'poacher', 'Хищник штрафной', 'Забивает больше всех и живёт у чужих ворот', 1.25, 0.78, 'shot', 3, { shooting: 0.34, pace: 0.12, dribbling: 0.08, physical: 0.08 }),
+    mkStyle('ST', 'target', 'Таран штрафной', 'Борется за мяч, сбрасывает партнёрам и продавливает оборону', 1.15, 1.10, 'pass', 2, { physical: 0.28, shooting: 0.18, passing: 0.16, pace: 0.04 }),
+    mkStyle('ST', 'runner', 'Скоростной форвард', 'Убегает в отрыв и обыгрывает защитников один в один', 1.05, 1.00, 'dribble', 3, { pace: 0.28, dribbling: 0.24, shooting: 0.18 }),
+  ],
+  CF: [
+    mkStyle('CF', 'finish', 'Форвард-завершитель', 'Завершает комбинации точным ударом', 1.25, 0.85, 'shot', 3, { shooting: 0.30, pace: 0.16, dribbling: 0.14 }),
+    mkStyle('CF', 'false', 'Ложная девятка', 'Опускается в центр, раздаёт пас и раскрывает партнёров', 1.00, 1.35, 'pass', 3, { passing: 0.30, dribbling: 0.22, shooting: 0.14 }),
+    mkStyle('CF', 'dribble', 'Дриблинг-форвард', 'Смещается между линиями и обыгрывает защиту', 1.15, 1.15, 'dribble', 3, { dribbling: 0.30, pace: 0.18, shooting: 0.16, passing: 0.12 }),
+  ],
+  WB: [
+    mkStyle('WB', 'run', 'Беговой латераль', 'Закрывает всю бровку и подключается к атакам', 0.95, 1.25, 'dribble', 3, { pace: 0.30, dribbling: 0.22, physical: 0.14, passing: 0.16, defending: 0.12 }),
+    mkStyle('WB', 'cross', 'Латераль-подающий', 'Отдаёт точные передачи и прострелы с края', 0.85, 1.35, 'pass', 3, { passing: 0.30, dribbling: 0.20, pace: 0.18, defending: 0.10 }),
+    mkStyle('WB', 'def', 'Оборонительный латераль', 'Играет строго сзади и подстраховывает центр', 0.80, 1.00, 'dribble', 2, { defending: 0.26, physical: 0.18, pace: 0.16 }),
+  ],
+};
+
+const STYLES = {};
+for (const list of Object.values(POSITION_STYLES)) {
+  for (const style of list) STYLES[style.id] = style;
+}
+
+function stylesForPos(pos) {
+  return POSITION_STYLES[roleKeyFor(pos)] || POSITION_STYLES.CM;
+}
+
+function defaultStyleForPos(pos) {
+  return stylesForPos(pos)[0].id;
+}
+
+function resolveStyleForPos(pos, style) {
+  const list = stylesForPos(pos);
+  if (list.some((s) => s.id === style)) return style;
+  const legacy = { sniper: 0, creator: 1, engine: 2 }[style];
+  return list[legacy == null ? 0 : legacy].id;
+}
+
+function ensureSelectedStyle() {
+  const list = stylesForPos(SELECTED_POS);
+  if (!list.some((s) => s.id === SELECTED_STYLE)) SELECTED_STYLE = list[0].id;
+  return list;
+}
 
 // Шесть глобальных уровней сложности: задают силу соперников, риски и награды.
 const DIFFICULTIES = [
@@ -961,7 +1073,11 @@ function randomName(used) {
 
 function clubInfo(id) { return CLUB_BY_ID.get(id) || null; }
 function posInfo(pos) { return POSITIONS[roleKeyFor(pos)] || POSITIONS.CM; }
-function styleInfo(style) { return STYLES[style] || STYLES.engine; }
+function styleInfo(style) {
+  if (STYLES[style]) return STYLES[style];
+  const pos = (S && S.player && S.player.pos) || SELECTED_POS || 'CM';
+  return STYLES[resolveStyleForPos(pos, style)] || POSITION_STYLES.CM[0];
+}
 
 function crestHtml(club, size) {
   if (!club) return '';
@@ -1338,7 +1454,7 @@ function finishCupRound(round) {
 let ENTERED = false;
 let NAME_INPUT = 'Алексей Смирнов';
 let SELECTED_POS = 'ST';
-let SELECTED_STYLE = 'sniper';
+let SELECTED_STYLE = 'ST_poacher';
 let SELECTED_DIFFICULTY = 'normal';
 let SELECTED_COUNTRY = 0;
 let SELECTED_LEAGUE = 0;
@@ -1382,7 +1498,7 @@ function startCareer(clubId, name, pos, style) {
   if (!c) return;
   const nm = String(name || '').trim() || 'Алексей Смирнов';
   const p0 = POSITIONS[pos] ? pos : (POSITION_ALIASES[pos] || 'ST');
-  const st0 = STYLES[style] ? style : 'sniper';
+  const st0 = resolveStyleForPos(p0, style);
   const diff0 = difficultyOf(SELECTED_DIFFICULTY);
   const baseAttrs = { pace: 57, shooting: 55, passing: 55, dribbling: 56, defending: 54, physical: 55 };
   const attrs = {};
@@ -2021,6 +2137,7 @@ function normalizeLoadedState() {
   if (S.player) {
     migratePlayerProgression(S.player);
     const pl = S.player;
+    pl.style = resolveStyleForPos(pl.pos, pl.style);
     if (pl.career && typeof pl.career.earnings !== 'number') pl.career.earnings = 0;
     if (typeof S.freeAgent !== 'boolean') S.freeAgent = false;
     if (typeof S.transferRequested !== 'boolean') S.transferRequested = false;
@@ -2113,9 +2230,11 @@ function posCardHtml(pos) {
 
 function styleCardHtml(key) {
   const d = STYLES[key];
+  if (!d) return '';
   const sel = SELECTED_STYLE === key;
   return `<button type="button" class="style-card ${sel ? 'selected' : ''}" data-action="pick-style" data-style="${key}" aria-pressed="${sel}">
-    <b>${d.name}</b><small>${d.desc}</small>
+    <b>${esc(d.name)}</b><small>${esc(d.desc)}</small>
+    <span class="style-focus">Акцент: ${esc(STYLE_BONUS_LABEL[d.bonus] || d.bonus)} +${d.bonusValue}</span>
   </button>`;
 }
 
@@ -2195,6 +2314,7 @@ function renderStartScreen() {
   }).join('');
   const selName = sel ? sel.name : 'клуб';
   const diff = difficultyOf(SELECTED_DIFFICULTY);
+  const posStyles = ensureSelectedStyle();
   el.innerHTML = `<div class="start-wrap">
     <div class="start-hero">
       <span class="kicker">${BALL_LOGO} Карьера футболиста</span>
@@ -2214,8 +2334,8 @@ function renderStartScreen() {
       <div class="step-title"><span class="n">3</span> Позиция</div>
       <div class="pos-grid">${Object.keys(POSITIONS).map(posCardHtml).join('')}</div>
 
-      <div class="step-title"><span class="n">4</span> Стиль игры</div>
-      <div class="style-grid">${Object.keys(STYLES).map(styleCardHtml).join('')}</div>
+      <div class="step-title"><span class="n">4</span> Стиль игры — <span class="muted" style="font-size:13px;font-weight:600">${esc(posInfo(SELECTED_POS).name)} · 3 стиля</span></div>
+      <div class="style-grid">${posStyles.map((s) => styleCardHtml(s.id)).join('')}</div>
 
       <div class="step-title"><span class="n">5</span> Страна и дивизион</div>
       <div class="start-select-row">
@@ -2236,7 +2356,7 @@ function renderStartScreen() {
         <div class="grow"></div>
         <button class="btn btn-primary" data-action="start-career" ${sel ? '' : 'disabled'}>Начать карьеру в «${esc(selName)}»</button>
       </div>
-      <div class="tiny start-note">В каждом дивизионе — свой чемпионат, Кубок и повышения/понижения. В стартовых клубах — три слабейших клуба выбранного дивизиона; сложность меняет силу соперников, риск травм, зарплаты и опыт.</div>
+      <div class="tiny start-note">В каждом дивизионе — свой чемпионат, Кубок и повышения/понижения. В стартовых клубах — три слабейших клуба выбранного дивизиона; сложность меняет силу соперников, риск травм, зарплаты и опыт. Для каждой позиции — по три стиля игры.</div>
     </div>
   </div>`;
 }
@@ -3323,11 +3443,8 @@ function attrSkillForChoice(kind) {
 }
 
 function styleBonusForChoice(kind) {
-  const st = S.player.style;
-  if (st === 'sniper' && kind === 'shot') return 3;
-  if (st === 'creator' && kind === 'pass') return 3;
-  if (st === 'engine' && (kind === 'dribble' || kind === 'gk_clear' || kind === 'gk_throw')) return 2;
-  return 0;
+  const st = styleInfo(S.player.style);
+  return st.bonus === kind ? (st.bonusValue || 3) : 0;
 }
 
 function opponentResistanceForChoice(kind, m) {
@@ -3939,8 +4056,13 @@ function openNewCareerConfirm() {
 
 function handleAction(action, d) {
   switch (action) {
-    case 'pick-pos': SELECTED_POS = d.pos; soundClick(); renderStartScreen(); break;
-    case 'pick-style': SELECTED_STYLE = d.style; soundClick(); renderStartScreen(); break;
+    case 'pick-pos':
+      if (SELECTED_POS !== d.pos) {
+        SELECTED_POS = d.pos;
+        SELECTED_STYLE = defaultStyleForPos(SELECTED_POS);
+      }
+      soundClick(); renderStartScreen(); break;
+    case 'pick-style': SELECTED_STYLE = resolveStyleForPos(SELECTED_POS, d.style); soundClick(); renderStartScreen(); break;
     case 'pick-difficulty': SELECTED_DIFFICULTY = d.difficulty; soundClick(); renderStartScreen(); break;
     case 'pick-club': SELECTED_CLUB = d.club; soundClick(); renderStartScreen(); break;
     case 'start-career': {
