@@ -1,0 +1,14 @@
+# Служебные файлы MultiTool и локальных проверок
+.multitool/
+.office-verify/
+
+# Локальный архив старой версии
+archive-old-career/
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
