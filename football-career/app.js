@@ -356,6 +356,10 @@ for (const lg of WORLD_LEAGUES) {
 }
 for (const list of WORLD_LEAGUES_BY_COUNTRY) list.sort((a, b) => a.tier - b.tier);
 const COUNTRIES = WORLD_COUNTRIES.map((c) => c.name);
+const WORLD_LEAGUE_BY_ID = new Map(WORLD_LEAGUES.map((lg) => [lg.id, lg]));
+const COUNTRY_LEAGUE_IDS_LOW_TO_HIGH = WORLD_COUNTRIES.map((c, idx) => (WORLD_LEAGUES_BY_COUNTRY[idx] || []).slice().sort((a, b) => b.tier - a.tier).map((lg) => lg.id));
+const WORLD_COUNTRY_IDX = new Map(WORLD_COUNTRIES.map((c) => [c.id, c.idx]));
+const DEFAULT_NATION_IDX = Math.max(0, WORLD_COUNTRIES.findIndex((c) => c.id === 'russia'));
 
 /** Пирамида страны в игровом порядке: индекс 0 — низший дивизион, последний — высший. */
 const COUNTRY_STATE_CACHE = new Map();
@@ -462,6 +466,7 @@ const ICONS = {
   table: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16M8 4v16M16 4v16"/></svg>',
   calendar: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>',
   career: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>',
+  trophy: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5a3 3 0 0 0 3 3M16 6h3a3 3 0 0 1-3 3M12 13v4M8 20h8"/></svg>',
   match: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8l4 3-1.6 5h-4.8L8 11z"/></svg>',
   back: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg>',
   soundOn: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>',
@@ -476,6 +481,8 @@ let MV = null;       // живой матч (не сохраняется)
 let VIEW = 'home';
 let SOUND_ON = true;
 let NEGOTIATION = null;
+let WORLD_VIEW_COUNTRY = null;
+let WORLD_VIEW_LEAGUE = null;
 
 const appEl = () => document.getElementById('app');
 const myClubId = () => (S ? S.player.clubId : null);
@@ -656,8 +663,9 @@ function buildSeason() {
   };
   const ntCalled = p.ovr >= NT_THRESHOLD;
   if (ntCalled) {
-    const pool = shuffle(WORLD_COUNTRIES.filter((c) => c.idx !== S.country.idx));
+    const pool = shuffle(WORLD_COUNTRIES.filter((c) => c.idx !== playerNationIdx()));
     season.ntOpponents = [pool[0].name, pool[1].name];
+    season.ntOpponentIdxs = [pool[0].idx, pool[1].idx];
   }
   season.events = buildEvents(ntCalled, season.schedule.length);
   const used = new Set([p.name]);
@@ -803,6 +811,629 @@ function finishCupRound(round) {
   }
 }
 
+/* ---------- 1.9. Мировая симуляция: другие лиги, страны и Кубки ---------- */
+
+const WORLD_SCHEDULE_CACHE = new Map();
+
+function worldTotalRounds(ids) {
+  const n = ids.length % 2 === 0 ? ids.length : ids.length + 1;
+  return Math.max(2, (n - 1) * 2);
+}
+
+/** Статический id дивизиона, в котором сейчас играет клуб игрока. */
+function playerWorldLeagueId() {
+  if (!S || !S.country || !S.season) return null;
+  const ids = COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[S.country.idx] || [];
+  return ids[S.season.leagueIdx] || null;
+}
+
+/** Создаёт таблицы и состояние матчей всех лиг мира, кроме активной лиги игрока. */
+function initWorldState(preserveMembers) {
+  const prev = preserveMembers && S.world && S.world.leagues ? S.world.leagues : null;
+  const nextMembers = preserveMembers && S.world && S.world.nextMembers ? S.world.nextMembers : null;
+  const playerLeague = playerWorldLeagueId();
+  const playerCountry = S.country.idx;
+  const leagues = {};
+  for (const lg of WORLD_LEAGUES) {
+    if (lg.id === playerLeague) continue;
+    let ids;
+    if (lg.countryIdx === playerCountry) {
+      const order = COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[playerCountry] || [];
+      const ti = order.indexOf(lg.id);
+      ids = (ti >= 0 && S.leagues[ti]) ? S.leagues[ti].slice() : lg.clubIds.slice();
+    } else if (nextMembers && Array.isArray(nextMembers[lg.id])) {
+      ids = nextMembers[lg.id].slice();
+    } else if (prev && prev[lg.id] && Array.isArray(prev[lg.id].ids)) {
+      ids = prev[lg.id].ids.slice();
+    } else {
+      ids = lg.clubIds.slice();
+    }
+    const rows = {};
+    for (const id of ids) rows[id] = [0, 0, 0, 0, 0];
+    leagues[lg.id] = {
+      id: lg.id, c: lg.countryIdx, tier: lg.tier, name: lg.name,
+      ids, rows, round: 0, total: worldTotalRounds(ids), cupWinner: null,
+    };
+  }
+  S.world = { season: S.seasonNumber, leagues };
+  if (!S.clubRatings) S.clubRatings = {};
+  for (const c of CLUBS) {
+    if (typeof S.clubRatings[c.id] !== 'number') S.clubRatings[c.id] = c.rating;
+  }
+  initInternationalCompetitions();
+  initNationalSeason();
+}
+
+/** Проверяет наличие мирового состояния; старые сохранения получают его при загрузке. */
+function ensureWorldState() {
+  if (!S || !S.player) return;
+  const playerLeague = playerWorldLeagueId();
+  let ok = !!(S.world && S.world.leagues && S.world.season === S.seasonNumber);
+  if (ok) {
+    for (const lg of WORLD_LEAGUES) {
+      if (lg.id === playerLeague) continue;
+      const wl = S.world.leagues[lg.id];
+      if (!wl || !Array.isArray(wl.ids) || !wl.rows || typeof wl.total !== 'number') { ok = false; break; }
+    }
+  }
+  if (!ok) initWorldState(true);
+  if (!S.clubRatings) S.clubRatings = {};
+  for (const c of CLUBS) {
+    if (typeof S.clubRatings[c.id] !== 'number') S.clubRatings[c.id] = c.rating;
+  }
+  if (!S.world.intl) initInternationalCompetitions();
+  if (!S.world.nationals || S.world.nationals.season !== S.seasonNumber) initNationalSeason();
+}
+
+function resetWorldSeason() {
+  initWorldState(true);
+  if (S.world) delete S.world.nextMembers;
+  WORLD_SCHEDULE_CACHE.clear();
+}
+
+function worldLeagueSchedule(leagueId, wl) {
+  const key = `${S.world.season}:${leagueId}:${wl.ids.join(',')}`;
+  let sched = WORLD_SCHEDULE_CACHE.get(key);
+  if (!sched) {
+    sched = buildSchedule(wl.ids);
+    WORLD_SCHEDULE_CACHE.set(key, sched);
+  }
+  return sched;
+}
+
+/** Матч двух клубов мира без участия игрока. */
+function simWorldMatch(homeId, awayId) {
+  const hp = clubRating(homeId) + rnd(-2.5, 2.5);
+  const ap = clubRating(awayId) + rnd(-2.5, 2.5);
+  const lh = clamp(1.30 * (hp / Math.max(1, ap)) * 1.12, 0.25, 3.6);
+  const la = clamp(1.30 * (ap / Math.max(1, hp)) * 0.95, 0.25, 3.6);
+  return { hs: poisson(lh), as: poisson(la) };
+}
+
+function worldPenaltyShootout(homeId, awayId) {
+  const hr = clubRating(homeId) + rnd(-2, 2);
+  const ar = clubRating(awayId) + rnd(-2, 2);
+  const pH = 0.5 + clamp((hr - ar) * 0.012, -0.2, 0.2);
+  const winner = Math.random() < pH ? homeId : awayId;
+  let hp = 0, ap = 0;
+  for (let i = 0; i < 5; i++) {
+    if (Math.random() < 0.76) hp++;
+    if (Math.random() < 0.74) ap++;
+  }
+  if (winner === homeId && hp <= ap) hp = ap + 1;
+  if (winner === awayId && ap <= hp) ap = hp + 1;
+  return { winner, pensH: hp, pensA: ap };
+}
+
+/** rows: [w, d, l, gf, ga], объект по clubId. */
+function worldApplyResult(wl, homeId, awayId, hs, as) {
+  const h = wl.rows[homeId];
+  const a = wl.rows[awayId];
+  if (!h || !a) return;
+  h[3] += hs; h[4] += as;
+  a[3] += as; a[4] += hs;
+  if (hs > as) { h[0]++; a[2]++; }
+  else if (hs < as) { a[0]++; h[2]++; }
+  else { h[1]++; a[1]++; }
+}
+
+/** Кубок дивизиона в фоновой лиге: 8 сильнейших клубов, три раунда на вылет. */
+function simulateWorldLeagueCup(wl) {
+  const pool = wl.ids.slice().sort((a, b) => clubRating(b) - clubRating(a)).slice(0, Math.min(8, wl.ids.length));
+  let cur = shuffle(pool);
+  while (cur.length > 1) {
+    const next = [];
+    for (let i = 0; i < cur.length; i += 2) {
+      if (i + 1 >= cur.length) { next.push(cur[i]); continue; }
+      const h = cur[i], a = cur[i + 1];
+      const r = simWorldMatch(h, a);
+      const winner = r.hs > r.as ? h : r.as > r.hs ? a : worldPenaltyShootout(h, a).winner;
+      next.push(winner);
+    }
+    cur = next;
+  }
+  return cur[0] || null;
+}
+
+function simulateWorldLeagueRound(leagueId, wl) {
+  const sched = worldLeagueSchedule(leagueId, wl);
+  const pairs = sched[wl.round] || [];
+  for (const [h, a] of pairs) {
+    const r = simWorldMatch(h, a);
+    worldApplyResult(wl, h, a, r.hs, r.as);
+  }
+  wl.round++;
+  if (wl.round >= wl.total && !wl.cupWinner) wl.cupWinner = simulateWorldLeagueCup(wl);
+}
+
+function simulateWorldLeagueToRound(leagueId, wl, target) {
+  const limit = Math.min(wl.total, target);
+  let guard = 0;
+  while (wl.round < limit && guard++ < 100) simulateWorldLeagueRound(leagueId, wl);
+}
+
+function playerLeagueProgress() {
+  const total = Math.max(1, S.season.schedule ? S.season.schedule.length : 1);
+  let played = 0;
+  for (const ev of S.season.events || []) {
+    if (ev.type === 'league' && ev.played) played++;
+  }
+  return { played, total };
+}
+
+/** Синхронизирует все фоновые лиги с количеством сыгранных туров игрока. */
+function syncWorldProgression(forceComplete) {
+  if (!S || !S.world || !S.world.leagues || !S.season) return;
+  const { played, total } = playerLeagueProgress();
+  const ratio = forceComplete ? 1 : Math.min(1, played / total);
+  for (const [leagueId, wl] of Object.entries(S.world.leagues)) {
+    const target = forceComplete ? wl.total : Math.min(wl.total, Math.floor(ratio * wl.total + 1e-9));
+    if (wl.round < target) simulateWorldLeagueToRound(leagueId, wl, target);
+  }
+  if (!S.world.intl) initInternationalCompetitions();
+  syncInternationalCompetitions(ratio, forceComplete);
+}
+
+function sortedWorldTable(leagueId) {
+  const wl = S && S.world && S.world.leagues ? S.world.leagues[leagueId] : null;
+  if (!wl) return [];
+  const rows = wl.ids.map((id) => {
+    const raw = wl.rows[id] || [0, 0, 0, 0, 0];
+    const w = raw[0], d = raw[1], l = raw[2], gf = raw[3], ga = raw[4];
+    const info = clubInfo(id) || { name: id };
+    return { id, name: info.name, played: w + d + l, w, d, l, gf, ga, gd: gf - ga, pts: w * 3 + d };
+  });
+  rows.sort((a, b) => (b.pts - a.pts) || (b.gd - a.gd) || (b.gf - a.gf) || a.name.localeCompare(b.name, 'ru'));
+  return rows;
+}
+
+/** Повышения и понижения во всех странах, кроме страны игрока (там уже работает S.leagues). */
+function applyWorldPromotions() {
+  if (!S || !S.world) return;
+  const next = {};
+  for (const [id, wl] of Object.entries(S.world.leagues)) next[id] = wl.ids.slice();
+  for (let c = 0; c < WORLD_COUNTRIES.length; c++) {
+    if (c === S.country.idx) continue;
+    const order = COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[c] || [];
+    if (order.length < 2) continue;
+    const before = order.map((id) => sortedWorldTable(id));
+    for (let t = 0; t + 1 < order.length; t++) {
+      const low = next[order[t]];
+      const high = next[order[t + 1]];
+      if (!low || !high) continue;
+      const lowSorted = before[t], highSorted = before[t + 1];
+      if (!lowSorted.length || !highSorted.length) continue;
+      const champ = lowSorted[0].id;
+      const loser = highSorted[highSorted.length - 1].id;
+      const iLow = low.indexOf(champ);
+      const iHigh = high.indexOf(loser);
+      if (iLow >= 0 && iHigh >= 0 && champ !== loser) {
+        low[iLow] = loser;
+        high[iHigh] = champ;
+      }
+    }
+  }
+  // Составы применяются при старте нового сезона; таблицы межсезонья остаются финальными.
+  S.world.nextMembers = next;
+}
+
+function worldLeaguesForCountry(countryIdx) {
+  if (!S || !S.world || !S.world.leagues) return [];
+  const order = COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[countryIdx] || [];
+  return order.map((id) => S.world.leagues[id]).filter(Boolean);
+}
+
+/* ---------- 1.10. Международные клубные турниры и сборные ---------- */
+
+const UEFA_COUNTRY_IDS = [
+  'england', 'spain', 'germany', 'italy', 'france', 'portugal', 'netherlands', 'belgium', 'turkey',
+  'austria', 'switzerland', 'croatia', 'denmark', 'scotland', 'ukraine', 'czech-republic', 'greece',
+  'poland', 'serbia', 'norway', 'sweden', 'romania', 'hungary', 'israel', 'slovakia', 'finland',
+  'ireland', 'slovenia', 'bosnia-n-herzegovina', 'bulgaria', 'iceland', 'northern-ireland', 'belarus',
+  'wales', 'azerbaijan', 'cyprus', 'kazakhstan', 'albania', 'armenia', 'macedonia', 'montenegro',
+  'kosovo', 'moldova', 'estonia', 'latvija', 'lithuania', 'luxembourg', 'faroe-islands', 'malta',
+  'gibraltar', 'andorra', 'san-marino', 'russia', 'georgia',
+];
+const CONMEBOL_COUNTRY_IDS = ['brazil', 'argentina', 'colombia', 'uruguay', 'chile', 'ecuador', 'paraguay', 'peru', 'bolivia', 'venezuela'];
+const UEFA_IDX_SET = new Set(UEFA_COUNTRY_IDS.map((id) => WORLD_COUNTRY_IDX.get(id)).filter((v) => v != null));
+const CONMEBOL_IDX_SET = new Set(CONMEBOL_COUNTRY_IDS.map((id) => WORLD_COUNTRY_IDX.get(id)).filter((v) => v != null));
+
+function knockoutStageName(teamCount) {
+  const names = { 64: '1/32 финала', 32: '1/16 финала', 16: '1/8 финала', 8: '1/4 финала', 4: '1/2 финала', 2: 'Финал' };
+  return names[teamCount] || 'Раунд';
+}
+
+/** Клубы для еврокубков: по 2 сильнейших клуба из высшего дивизиона каждой страны. */
+function intlLeagueTeamOrder(leagueId) {
+  const lg = WORLD_LEAGUE_BY_ID.get(leagueId);
+  if (!lg) return [];
+  const wl = S && S.world && S.world.leagues ? S.world.leagues[leagueId] : null;
+  if (wl && wl.round > 0) return sortedWorldTable(leagueId).map((r) => r.id);
+  if (leagueId === playerWorldLeagueId() && S && S.season) {
+    const table = sortedTable();
+    if (table.some((c) => c.played > 0)) return table.map((c) => c.id);
+  }
+  return lg.clubIds.slice().sort((a, b) => clubRating(b) - clubRating(a) || a.localeCompare(b));
+}
+
+function buildIntlClubPool(countryIdxs) {
+  const pool = [];
+  const myId = myClubId();
+  for (const cidx of countryIdxs) {
+    const order = COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[cidx] || [];
+    const topId = order[order.length - 1];
+    if (!topId) continue;
+    intlLeagueTeamOrder(topId).filter((id) => id !== myId).slice(0, 2).forEach((id, i) => {
+      pool.push({ id, score: clubRating(id) + (i === 0 ? 2 : 0) });
+    });
+  }
+  pool.sort((a, b) => b.score - a.score || clubRating(b.id) - clubRating(a.id) || a.id.localeCompare(b.id));
+  const out = [];
+  for (const entry of pool) if (!out.includes(entry.id)) out.push(entry.id);
+  return out;
+}
+
+function createIntlClubTournament(id, name, region, teamIds) {
+  const seeded = teamIds.slice().sort((a, b) => clubRating(b) - clubRating(a) || a.localeCompare(b));
+  const pairs = [];
+  for (let i = 0; i < Math.floor(seeded.length / 2); i++) {
+    pairs.push({ home: seeded[i], away: seeded[seeded.length - 1 - i], hs: null, as: null, pensH: null, pensA: null, winner: null, played: false });
+  }
+  return {
+    id, name, region, teams: seeded,
+    rounds: [{ name: knockoutStageName(seeded.length), pairs, done: false }],
+    roundsDone: 0, totalRounds: Math.max(1, Math.round(Math.log2(seeded.length))),
+    winner: null, runnerUp: null,
+  };
+}
+
+function initInternationalCompetitions() {
+  if (!S || !S.world) return;
+  const uefa = buildIntlClubPool(Array.from(UEFA_IDX_SET));
+  const conmebol = buildIntlClubPool(Array.from(CONMEBOL_IDX_SET));
+  const comps = {};
+  if (uefa.length >= 16) {
+    comps.ucl = createIntlClubTournament('ucl', 'Лига чемпионов', 'UEFA', uefa.slice(0, 16));
+    if (uefa.length >= 48) {
+      comps.uel = createIntlClubTournament('uel', 'Лига Европы', 'UEFA', uefa.slice(16, 32));
+      comps.uecl = createIntlClubTournament('uecl', 'Лига конференций', 'UEFA', uefa.slice(32, 48));
+    }
+  }
+  if (conmebol.length >= 16) comps.libertadores = createIntlClubTournament('libertadores', 'Копа Либертадорес', 'CONMEBOL', conmebol.slice(0, 16));
+  S.world.intl = comps;
+}
+
+function simulateIntlRound(comp) {
+  if (!comp || comp.winner) return;
+  const rd = comp.rounds[comp.roundsDone];
+  if (!rd) return;
+  for (const pair of rd.pairs) {
+    if (pair.played) continue;
+    const r = simWorldMatch(pair.home, pair.away);
+    pair.hs = r.hs; pair.as = r.as;
+    if (r.hs === r.as) {
+      const pen = worldPenaltyShootout(pair.home, pair.away);
+      pair.pensH = pen.pensH; pair.pensA = pen.pensA; pair.winner = pen.winner;
+    } else {
+      pair.winner = r.hs > r.as ? pair.home : pair.away;
+    }
+    pair.played = true;
+  }
+  rd.done = true;
+  comp.roundsDone++;
+  const winners = rd.pairs.map((p) => p.winner);
+  if (winners.length === 1) {
+    comp.winner = winners[0];
+    const fp = rd.pairs[0];
+    comp.runnerUp = fp ? (fp.home === comp.winner ? fp.away : fp.home) : null;
+    return;
+  }
+  const nextPairs = [];
+  for (let i = 0; i < winners.length; i += 2) {
+    nextPairs.push({ home: winners[i], away: winners[i + 1], hs: null, as: null, pensH: null, pensA: null, winner: null, played: false });
+  }
+  comp.rounds.push({ name: knockoutStageName(winners.length), pairs: nextPairs, done: false });
+}
+
+function syncInternationalCompetitions(ratio, forceComplete) {
+  if (!S || !S.world) return;
+  if (!S.world.intl) initInternationalCompetitions();
+  const r = forceComplete ? 1 : Math.min(1, Math.max(0, ratio || 0));
+  for (const comp of Object.values(S.world.intl || {})) {
+    const target = forceComplete ? comp.totalRounds : Math.min(comp.totalRounds, Math.floor(r * comp.totalRounds + 1e-9));
+    let guard = 0;
+    while (comp.roundsDone < target && !comp.winner && guard++ < 12) simulateIntlRound(comp);
+  }
+}
+
+/** Евро — в среднем раз в 2,5 года: интервалы 2 и 3 сезона чередуются (2028, 2030, 2033, 2035...). */
+function isWorldCupYear(year) {
+  return year >= 2026 && ((year - 2026) % 4 === 0);
+}
+
+function isEuroYear(year) {
+  if (year < 2028) return false;
+  const d = year - 2028;
+  return (d % 5 === 0) || (d % 5 === 2);
+}
+
+function nationRating(countryIdx) {
+  const state = countryStateFor(countryIdx);
+  const topIds = (state.leagues[state.leagues.length - 1] || []);
+  const ratings = topIds.map((id) => clubRating(id)).sort((a, b) => b - a).slice(0, 11);
+  let base = ratings.length ? ratings.reduce((a, b) => a + b, 0) / ratings.length : 50;
+  if (S && S.player && playerNationIdx() === countryIdx) {
+    const ovr = Number(S.player.ovr) || 55;
+    base += Math.max(0, ovr - base) * 0.55;
+  }
+  return clamp(round1(base), 35, 95);
+}
+
+function simNationalMatch(homeIdx, awayIdx) {
+  const hp = nationRating(homeIdx) + rnd(-2.5, 2.5);
+  const ap = nationRating(awayIdx) + rnd(-2.5, 2.5);
+  const lh = clamp(1.30 * (hp / Math.max(1, ap)) * 1.08, 0.25, 3.6);
+  const la = clamp(1.30 * (ap / Math.max(1, hp)) * 0.95, 0.25, 3.6);
+  return { hs: poisson(lh), as: poisson(la) };
+}
+
+function nationalPenaltyShootout(homeIdx, awayIdx) {
+  const hr = nationRating(homeIdx) + rnd(-2, 2);
+  const ar = nationRating(awayIdx) + rnd(-2, 2);
+  const pH = 0.5 + clamp((hr - ar) * 0.012, -0.2, 0.2);
+  const winner = Math.random() < pH ? homeIdx : awayIdx;
+  let hp = 0, ap = 0;
+  for (let i = 0; i < 5; i++) {
+    if (Math.random() < 0.76) hp++;
+    if (Math.random() < 0.74) ap++;
+  }
+  if (winner === homeIdx && hp <= ap) hp = ap + 1;
+  if (winner === awayIdx && ap <= hp) ap = hp + 1;
+  return { winner, pensH: hp, pensA: ap };
+}
+
+function newNationalPair(home, away) {
+  return { home, away, hs: null, as: null, pensH: null, pensA: null, winner: null, played: false };
+}
+
+function createNationalTournament(id, name, teamIdxs) {
+  const seeded = teamIdxs.slice().sort((a, b) => nationRating(b) - nationRating(a) || a - b);
+  const pairs = [];
+  for (let i = 0; i < Math.floor(seeded.length / 2); i++) pairs.push(newNationalPair(seeded[i], seeded[seeded.length - 1 - i]));
+  return {
+    id, name, teams: seeded, rounds: [{ name: knockoutStageName(seeded.length), pairs, done: false }],
+    roundsDone: 0, totalRounds: Math.max(1, Math.round(Math.log2(seeded.length))),
+    winner: null, runnerUp: null, playerIn: false,
+  };
+}
+
+function simulateNationalPair(pair) {
+  if (!pair || pair.played) return;
+  const r = simNationalMatch(pair.home, pair.away);
+  pair.hs = r.hs; pair.as = r.as;
+  if (r.hs === r.as) {
+    const pen = nationalPenaltyShootout(pair.home, pair.away);
+    pair.pensH = pen.pensH; pair.pensA = pen.pensA; pair.winner = pen.winner;
+  } else {
+    pair.winner = r.hs > r.as ? pair.home : pair.away;
+  }
+  pair.played = true;
+}
+
+function completeNationalRound(tour, roundIdx) {
+  const rd = tour.rounds[roundIdx];
+  if (!rd) return;
+  for (const pair of rd.pairs) if (!pair.played) simulateNationalPair(pair);
+  rd.done = true;
+  tour.roundsDone = Math.max(tour.roundsDone, roundIdx + 1);
+  const winners = rd.pairs.map((p) => p.winner);
+  if (winners.length === 1) {
+    tour.winner = winners[0];
+    const fp = rd.pairs[0];
+    tour.runnerUp = fp ? (fp.home === tour.winner ? fp.away : fp.home) : null;
+    return;
+  }
+  if (tour.rounds.length <= roundIdx + 1) {
+    const pairs = [];
+    for (let i = 0; i < winners.length; i += 2) pairs.push(newNationalPair(winners[i], winners[i + 1]));
+    tour.rounds.push({ name: knockoutStageName(winners.length), pairs, done: false });
+  }
+}
+
+function simulateNationalTournamentToEnd(tour) {
+  let guard = 0;
+  while (tour && !tour.winner && guard++ < 10) {
+    const idx = tour.rounds.findIndex((rd) => !rd.done);
+    if (idx < 0) break;
+    completeNationalRound(tour, idx);
+  }
+}
+
+function pickNationalParticipants(compId) {
+  const pool = compId === 'euro' ? Array.from(UEFA_IDX_SET) : WORLD_COUNTRIES.map((c) => c.idx);
+  const size = compId === 'euro' ? 16 : 32;
+  const sorted = pool.slice().sort((a, b) => nationRating(b) - nationRating(a) || a - b);
+  const selected = sorted.slice(0, size);
+  if (S && S.player && S.player.ovr >= NT_THRESHOLD) {
+    const nat = playerNationIdx();
+    const allowed = compId !== 'euro' || UEFA_IDX_SET.has(nat);
+    if (allowed && !selected.includes(nat)) {
+      if (selected.length >= size) selected[selected.length - 1] = nat;
+      else selected.push(nat);
+    }
+  }
+  return selected;
+}
+
+function appendNationalPlayerEvent(tour, roundIdx) {
+  if (!S || !S.season || !tour) return;
+  const rd = tour.rounds[roundIdx];
+  if (!rd) return;
+  const nat = playerNationIdx();
+  const pairIdx = rd.pairs.findIndex((p) => !p.played && (p.home === nat || p.away === nat));
+  if (pairIdx < 0) return;
+  const pair = rd.pairs[pairIdx];
+  const oppIdx = pair.home === nat ? pair.away : pair.home;
+  const exists = S.season.events.some((e) => e.type === 'nt' && e.tournament === tour.id && e.round === roundIdx && e.pairIdx === pairIdx);
+  if (exists) return;
+  S.season.events.push({
+    type: 'nt', tournament: tour.id, tournamentName: tour.name, round: roundIdx, pairIdx,
+    stageName: rd.name, oppIdx, oppName: nationName(oppIdx), label: `${tour.name} · ${rd.name}`,
+  });
+}
+
+function initNationalSeason() {
+  if (!S || !S.world) return;
+  const year = S.year;
+  const active = [];
+  if (isWorldCupYear(year)) active.push('worldcup');
+  if (isEuroYear(year)) active.push('euro');
+  const comps = {};
+  const nat = playerNationIdx();
+  for (const id of active) {
+    const name = id === 'worldcup' ? 'Чемпионат мира' : 'Чемпионат Европы';
+    const teams = pickNationalParticipants(id);
+    const tour = createNationalTournament(id, name, teams);
+    tour.year = year;
+    tour.playerIn = S.phase === 'season' && S.player.ovr >= NT_THRESHOLD && teams.includes(nat);
+    comps[id] = tour;
+    if (!tour.playerIn) simulateNationalTournamentToEnd(tour);
+  }
+  S.world.nationals = { season: S.seasonNumber, year, comps };
+  for (const id of active) {
+    if (comps[id] && comps[id].playerIn) appendNationalPlayerEvent(comps[id], 0);
+  }
+}
+
+function nationalEventInfo(ev) {
+  const myNat = playerNationIdx();
+  if (ev && ev.oppIdx != null) {
+    return {
+      name: ev.oppName || nationName(ev.oppIdx), rating: nationRating(ev.oppIdx),
+      label: ev.label || `${ev.tournamentName || 'Сборная'}${ev.stageName ? ' · ' + ev.stageName : ''}`,
+    };
+  }
+  const name = (S && S.season && S.season.ntOpponents && S.season.ntOpponents[ev.idx]) || 'соперник';
+  const idx = S && S.season && S.season.ntOpponentIdxs ? S.season.ntOpponentIdxs[ev.idx] : null;
+  return { name, rating: idx != null ? nationRating(idx) : 76, label: `Сборная ${nationName(myNat)} · товарищеский матч` };
+}
+
+function resolveNationalPlayerMatch(ev, m) {
+  if (!ev || !ev.tournament || !S.world || !S.world.nationals) return;
+  const tour = S.world.nationals.comps && S.world.nationals.comps[ev.tournament];
+  if (!tour) return;
+  const rd = tour.rounds[ev.round];
+  if (!rd) return;
+  const pair = rd.pairs[ev.pairIdx];
+  if (!pair) return;
+  const nat = playerNationIdx();
+  const playerHome = pair.home === nat;
+  const myG = m.homeScore, oppG = m.awayScore;
+  pair.hs = playerHome ? myG : oppG;
+  pair.as = playerHome ? oppG : myG;
+  if (pair.hs === pair.as) {
+    const pen = nationalPenaltyShootout(pair.home, pair.away);
+    pair.pensH = pen.pensH; pair.pensA = pen.pensA; pair.winner = pen.winner;
+    m.pens = { pensH: playerHome ? pen.pensH : pen.pensA, pensA: playerHome ? pen.pensA : pen.pensH };
+  } else {
+    pair.winner = pair.hs > pair.as ? pair.home : pair.away;
+    m.pens = null;
+  }
+  pair.played = true;
+  const advanced = pair.winner === nat;
+  completeNationalRound(tour, ev.round);
+  m.won = advanced;
+  m.drew = false;
+  if (advanced && !tour.winner) appendNationalPlayerEvent(tour, ev.round + 1);
+  else if (!advanced) simulateNationalTournamentToEnd(tour);
+}
+
+/** Пропуск матча сборной (травма): результат матча определяет симуляция турнира. */
+function skipNationalTournamentEvent(ev) {
+  if (!ev || !ev.tournament || !S.world || !S.world.nationals) return;
+  const tour = S.world.nationals.comps && S.world.nationals.comps[ev.tournament];
+  if (!tour) return;
+  const rd = tour.rounds[ev.round];
+  if (!rd) return;
+  const pair = rd.pairs[ev.pairIdx];
+  if (!pair) {
+    completeNationalRound(tour, ev.round);
+    simulateNationalTournamentToEnd(tour);
+    return;
+  }
+  const nat = playerNationIdx();
+  if (!pair.played) simulateNationalPair(pair);
+  const playerHome = pair.home === nat;
+  const myG = playerHome ? pair.hs : pair.as;
+  const oppG = playerHome ? pair.as : pair.hs;
+  const advanced = pair.winner === nat;
+  const drawn = pair.hs === pair.as;
+  ev.result = {
+    skipped: true, nt: true, hs: myG, as: oppG, win: advanced, draw: false,
+    oppName: ev.oppName || nationName(ev.oppIdx), isHome: playerHome,
+    pensH: drawn ? (playerHome ? pair.pensH : pair.pensA) : null,
+    pensA: drawn ? (playerHome ? pair.pensA : pair.pensH) : null,
+  };
+  completeNationalRound(tour, ev.round);
+  if (advanced && !tour.winner) appendNationalPlayerEvent(tour, ev.round + 1);
+  else if (!advanced) simulateNationalTournamentToEnd(tour);
+}
+
+function ensureNationalTournamentsComplete() {
+  if (!S || !S.world || !S.world.nationals) return;
+  for (const tour of Object.values(S.world.nationals.comps || {})) {
+    if (!tour.winner) simulateNationalTournamentToEnd(tour);
+  }
+}
+
+function collectSeasonWinners(table) {
+  const winners = [];
+  const t = table || sortedTable();
+  if (t[0]) winners.push({ group: 'Ваш клуб и лига', comp: 'Чемпионат', title: S.season.leagueName, winner: t[0].name, detail: `${t[0].pts} очк.` });
+  if (S.season.cup && S.season.cup.champion) {
+    const c = clubInfo(S.season.cup.champion);
+    winners.push({ group: 'Ваш клуб и лига', comp: 'Кубок страны', title: 'Кубок страны', winner: c ? c.name : '—', detail: '' });
+  }
+  const intl = S.world && S.world.intl ? S.world.intl : {};
+  for (const id of ['ucl', 'uel', 'uecl', 'libertadores']) {
+    const comp = intl[id];
+    if (!comp || !comp.winner) continue;
+    const w = clubInfo(comp.winner);
+    const r = comp.runnerUp != null ? clubInfo(comp.runnerUp) : null;
+    winners.push({ group: 'Международные клубные турниры', comp: comp.name, title: comp.name, winner: w ? w.name : '—', detail: r ? `финалист: ${r.name}` : '' });
+  }
+  const nat = S.world && S.world.nationals && S.world.nationals.comps ? S.world.nationals.comps : {};
+  for (const id of ['worldcup', 'euro']) {
+    const tour = nat[id];
+    if (!tour || tour.winner == null) continue;
+    winners.push({
+      group: 'Турниры сборных', comp: tour.name, title: `${tour.name} ${tour.year || ''}`.trim(),
+      winner: nationName(tour.winner), detail: tour.runnerUp != null ? `финалист: ${nationName(tour.runnerUp)}` : '',
+    });
+  }
+  return winners;
+}
+
 /* =====================================================================
    Часть 2: игровые системы — старт карьеры, развитие, сезоны, трансферы.
    ===================================================================== */
@@ -813,8 +1444,24 @@ let SELECTED_POS = 'ST';
 let SELECTED_STYLE = 'ST_poacher';
 let SELECTED_DIFFICULTY = 'normal';
 let SELECTED_COUNTRY = 0;
+let SELECTED_NATION = null;
 let SELECTED_LEAGUE = 0;
 let SELECTED_CLUB = null;
+
+function playerNationIdx() {
+  if (S && S.player && typeof S.player.nationIdx === 'number' && WORLD_COUNTRIES[S.player.nationIdx]) return S.player.nationIdx;
+  return DEFAULT_NATION_IDX;
+}
+
+function nationName(idx) {
+  const c = WORLD_COUNTRIES[idx];
+  return c ? c.name : 'Россия';
+}
+
+function selectedNationIdx() {
+  const fallback = clamp(Number(SELECTED_COUNTRY) || 0, 0, Math.max(0, WORLD_COUNTRIES.length - 1));
+  return SELECTED_NATION == null ? fallback : clamp(Number(SELECTED_NATION) || 0, 0, Math.max(0, WORLD_COUNTRIES.length - 1));
+}
 
 function difficultyMod() {
   return difficultyOf((S && S.difficulty) || SELECTED_DIFFICULTY || 'normal');
@@ -868,6 +1515,8 @@ function startCareer(clubId, name, pos, style) {
   const ovr = computeOvr(attrs, p0);
   const pot = clamp(rndInt(76, 93), ovr + 10, 97);
   const ci = c.countryIdx;
+  const nationIdx = selectedNationIdx();
+  const nation = WORLD_COUNTRIES[nationIdx] || WORLD_COUNTRIES[DEFAULT_NATION_IDX] || { name: 'Россия' };
   const cs = countryStateFor(ci);
   const leagues = cs.leagues.map((a) => a.slice());
   const leagueNames = cs.leagueNames.slice();
@@ -881,6 +1530,7 @@ function startCareer(clubId, name, pos, style) {
     country: { id: cs.countryId, name: cs.countryName, idx: ci },
     player: {
       name: nm, pos: p0, style: st0, age: START_AGE, ovr, pot, attrs,
+      nationIdx, nationName: nation.name,
       form: 82, fitness: 100, injury: 0,
       clubId, salary: salary0,
       contract: {
@@ -903,7 +1553,8 @@ function startCareer(clubId, name, pos, style) {
     phase: 'season',
   };
   S.season = buildSeason();
-  addNews(`Вы начинаете карьеру в «${c.name}» (${cs.leagueNames[gameTier]}, ${cs.countryName}). Возраст — ${START_AGE} лет, потенциал — ${pot}. Сложность — «${diff0.name}».`, 'season');
+  initWorldState(false);
+  addNews(`Вы начинаете карьеру в «${c.name}» (${cs.leagueNames[gameTier]}, ${cs.countryName}). Возраст — ${START_AGE} лет, потенциал — ${pot}. Гражданство — ${nation.name}. Сложность — «${diff0.name}».`, 'season');
   addNews(`Впереди ${S.season.schedule.length} туров чемпионата и Кубок страны. Удачи!`, 'club');
   ENTERED = true;
   VIEW = 'home';
@@ -973,7 +1624,7 @@ function upgradeAttribute(key) {
   p.sp -= 1;
   p.attrs[key] = Math.min(99, (p.attrs[key] || 0) + 1);
   refreshOvr();
-  if (before < NT_THRESHOLD && p.ovr >= NT_THRESHOLD) addNews(`Вызов в сборную! ${p.name} может сыграть за Россию в этом сезоне.`, 'trophy');
+  if (before < NT_THRESHOLD && p.ovr >= NT_THRESHOLD) addNews(`Вызов в сборную! ${p.name} может сыграть за ${nationName(playerNationIdx())} в этом сезоне.`, 'trophy');
   return { ok: true, key, value: p.attrs[key], ovrBefore: before, ovrAfter: p.ovr };
 }
 
@@ -1191,6 +1842,15 @@ function endSeason() {
   const club = myClub();
   const season = S.season;
   const table = sortedTable();
+  ensureWorldState();
+  syncWorldProgression(true);
+  ensureNationalTournamentsComplete();
+  const seasonWinners = collectSeasonWinners(table);
+  if (!Array.isArray(S.tournamentHistory)) S.tournamentHistory = [];
+  if (!S.tournamentHistory.some((entry) => entry.season === S.seasonNumber)) {
+    S.tournamentHistory.unshift({ season: S.seasonNumber, year: S.year, winners: seasonWinners.map((w) => ({ ...w })) });
+    S.tournamentHistory = S.tournamentHistory.slice(0, 20);
+  }
   const place = table.findIndex((c) => c.id === p.clubId) + 1;
   const cupResult = determineCupResult();
   const sStats = p.seasonStats;
@@ -1234,8 +1894,13 @@ function endSeason() {
   // --- повышения и понижения между уровнями
   const tierOrder = [];
   for (let t = 0; t < S.leagues.length; t++) {
-    if (t === season.leagueIdx) tierOrder.push(table.map((c) => c.id));
-    else tierOrder.push([...S.leagues[t]].sort((a, b) => clubRating(b) - clubRating(a)));
+    if (t === season.leagueIdx) {
+      tierOrder.push(table.map((c) => c.id));
+    } else {
+      const leagueId = (COUNTRY_LEAGUE_IDS_LOW_TO_HIGH[S.country.idx] || [])[t];
+      const wtable = leagueId && S.world && S.world.leagues[leagueId] ? sortedWorldTable(leagueId) : [];
+      tierOrder.push(wtable.length ? wtable.map((r) => r.id) : [...S.leagues[t]].sort((a, b) => clubRating(b) - clubRating(a)));
+    }
   }
   const promoted = [];
   const relegated = [];
@@ -1255,6 +1920,7 @@ function endSeason() {
   }
   const myPromoted = promoted.includes(p.clubId);
   const myRelegated = relegated.includes(p.clubId);
+  applyWorldPromotions();
 
   // --- рейтинги клубов слегка меняются
   for (const id of Object.keys(S.clubRatings)) {
@@ -1290,6 +1956,7 @@ function endSeason() {
     goals: sStats.goals, assists: sStats.assists, apps: sStats.apps, avg: round1(avg),
     honours: freshHonours.map((h) => h.title), promoted: myPromoted, relegated: myRelegated,
     clubName: club.name || clubInfo(p.clubId).name, tableTop: table.slice(0, 3).map((c) => ({ name: c.name, pts: c.pts })),
+    winners: seasonWinners,
   };
 
   // --- новости
@@ -1306,6 +1973,7 @@ function endSeason() {
     S.phase = 'retired';
     save();
     render();
+    openSeasonWinnersModal();
     return;
   }
 
@@ -1329,6 +1997,7 @@ function endSeason() {
   save();
   VIEW = 'home';
   render();
+  openSeasonWinnersModal();
 }
 
 /* ---------- 2.6. Новый сезон ---------- */
@@ -1351,11 +2020,13 @@ function startNewSeason() {
   p.injury = 0;
   S.offers = [];
   S.transferRequested = false;
+  closeModal();
   S.seasonNumber++;
   S.year++;
   S.season = buildSeason();
-  S.lastSummary = null;
   S.phase = 'season';
+  resetWorldSeason();
+  S.lastSummary = null;
   const c = myClub();
   addNews(`Сезон ${S.seasonNumber} (${S.year}) стартует: «${c.name}» выступает в ${myLeagueName()}.`, 'season');
   save();
@@ -1406,6 +2077,7 @@ function skipEvent(ev) {
     S.season.eventIndex++;
     p.injury = Math.max(0, p.injury - 1);
     p.fitness = clamp(p.fitness + 16, 0, 100);
+    syncWorldProgression();
     save();
     return;
   }
@@ -1434,7 +2106,12 @@ function skipEvent(ev) {
     return;
   }
   if (ev.type === 'nt') {
-    ev.result = { skipped: true, nt: true, oppName: S.season.ntOpponents[ev.idx] || 'соперник' };
+    if (ev.tournament) {
+      skipNationalTournamentEvent(ev);
+    } else {
+      const info = nationalEventInfo(ev);
+      ev.result = { skipped: true, nt: true, oppName: info.name };
+    }
     ev.played = true;
     S.season.eventIndex++;
     p.injury = Math.max(0, p.injury - 1);
@@ -1479,6 +2156,7 @@ function normalizeLoadedState() {
   if (!Array.isArray(S.history)) S.history = [];
   if (!Array.isArray(S.honours)) S.honours = [];
   if (!Array.isArray(S.offers)) S.offers = [];
+  if (!Array.isArray(S.tournamentHistory)) S.tournamentHistory = [];
   if (!S.clubRatings) {
     S.clubRatings = {};
     for (const ids of S.leagues) for (const id of ids) {
@@ -1494,6 +2172,10 @@ function normalizeLoadedState() {
     migratePlayerProgression(S.player);
     const pl = S.player;
     pl.style = resolveStyleForPos(pl.pos, pl.style);
+    if (typeof pl.nationIdx !== 'number' || !WORLD_COUNTRIES[pl.nationIdx]) {
+      pl.nationIdx = DEFAULT_NATION_IDX;
+      pl.nationName = nationName(pl.nationIdx);
+    }
     if (pl.career && typeof pl.career.earnings !== 'number') pl.career.earnings = 0;
     if (typeof S.freeAgent !== 'boolean') S.freeAgent = false;
     if (typeof S.transferRequested !== 'boolean') S.transferRequested = false;
@@ -1514,6 +2196,10 @@ function normalizeLoadedState() {
     }
   }
   if (!S.season) S.season = buildSeason();
+  if (S.player && S.season) {
+    ensureWorldState();
+    syncWorldProgression();
+  }
 }
 
 /* =====================================================================
@@ -1644,7 +2330,7 @@ function renderStartScreen() {
           ${crestHtml(club, 54)}
           <div style="flex:1;min-width:200px">
             <b style="font-size:21px">${esc(p.name)}</b>
-            <div class="muted small" style="margin-top:3px">${posInfo(p.pos).name} · ${p.age} лет · рейтинг <b class="gold">${p.ovr}</b> · «${esc(club.name)}» · ${esc(difficultyMod().name)}</div>
+            <div class="muted small" style="margin-top:3px">${posInfo(p.pos).name} · ${p.age} лет · рейтинг <b class="gold">${p.ovr}</b> · «${esc(club.name)}» · сборная ${esc(nationName(p.nationIdx))} · ${esc(difficultyMod().name)}</div>
             <div class="small" style="margin-top:5px">${esc(where)} · голы <b class="strong">${p.career.goals}</b> · матчи <b class="strong">${p.career.apps}</b></div>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -1664,6 +2350,8 @@ function renderStartScreen() {
     return;
   }
   const countryOpts = WORLD_COUNTRIES.map((c) => `<option value="${c.idx}" ${c.idx === SELECTED_COUNTRY ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  const nationIdx = selectedNationIdx();
+  const nationOpts = WORLD_COUNTRIES.map((c) => `<option value="${c.idx}" ${c.idx === nationIdx ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
   const leagueOpts = cs.leagues.map((arr, li) => {
     const mark = li === 0 ? ' · низший' : li === cs.leagues.length - 1 ? ' · высший' : '';
     return `<option value="${li}" ${li === SELECTED_LEAGUE ? 'selected' : ''}>${esc(cs.leagueNames[li])} · ${arr.length} кл.${mark}</option>`;
@@ -1693,11 +2381,15 @@ function renderStartScreen() {
       <div class="step-title"><span class="n">4</span> Стиль игры — <span class="muted" style="font-size:13px;font-weight:600">${esc(posInfo(SELECTED_POS).name)} · 3 стиля</span></div>
       <div class="style-grid">${posStyles.map((s) => styleCardHtml(s.id)).join('')}</div>
 
-      <div class="step-title"><span class="n">5</span> Страна и дивизион</div>
-      <div class="start-select-row">
+      <div class="step-title"><span class="n">5</span> Страна, гражданство и дивизион</div>
+      <div class="start-select-row three">
         <div class="coach-input-wrap">
-          <label for="country-select">Страна</label>
+          <label for="country-select">Страна чемпионата</label>
           <select id="country-select" class="start-select">${countryOpts}</select>
+        </div>
+        <div class="coach-input-wrap">
+          <label for="nation-select">Гражданство (сборная)</label>
+          <select id="nation-select" class="start-select">${nationOpts}</select>
         </div>
         <div class="coach-input-wrap">
           <label for="league-select">Дивизион</label>
@@ -1725,6 +2417,7 @@ function navItems() {
     ['player', 'Игрок', ICONS.player],
     ['growth', 'Прокачка', ICONS.growth],
     ['table', 'Таблица', ICONS.table],
+    ['tournaments', 'Турниры', ICONS.trophy],
     ['calendar', 'Календарь', ICONS.calendar],
     ['career', 'Карьера', ICONS.career],
   ];
@@ -1738,7 +2431,8 @@ function seasonStatusText() {
   if (S.phase === 'retired') return 'карьера завершена';
   const total = S.season.schedule ? S.season.schedule.length : 14;
   const played = S.season.events.filter((e) => e.type === 'league' && e.played).length;
-  if (played >= total) return 'сезон завершён';
+  if (S.season.eventIndex >= S.season.events.length) return 'сезон завершён';
+  if (played >= total) return 'матчи сборной';
   return `Тур ${played + 1} из ${total}`;
 }
 
@@ -1762,6 +2456,7 @@ function renderShell() {
     case 'player': viewHtml = buildPlayerView(); break;
     case 'growth': viewHtml = buildGrowthView(); break;
     case 'table': viewHtml = buildTableView(); break;
+    case 'tournaments': viewHtml = buildTournamentsView(); break;
     case 'calendar': viewHtml = buildCalendarView(); break;
     case 'career': viewHtml = buildCareerView(); break;
     case 'match': viewHtml = buildMatchView(); break;
@@ -1874,16 +2569,23 @@ function currentFixturePeek() {
     return { type: 'cup', label: `Кубок · ${S.season.cup.rounds[ev.round].name}`, round: ev.round, isHome, oppId, oppName: clubInfo(oppId).name, oppRating: effectiveOpponentRating(oppId) };
   }
   if (ev.type === 'nt') {
-    const opp = S.season.ntOpponents[ev.idx] || 'соперник';
-    return { type: 'nt', label: 'Сборная России · товарищеский матч', round: ev.idx, isHome: true, oppId: null, oppName: opp, oppRating: clamp(round1(76 + difficultyMod().ratingDelta), 30, 99) };
+    const info = nationalEventInfo(ev);
+    let isHome = true;
+    if (ev.tournament && S.world && S.world.nationals) {
+      const tour = S.world.nationals.comps && S.world.nationals.comps[ev.tournament];
+      const pair = tour && tour.rounds[ev.round] && tour.rounds[ev.round].pairs[ev.pairIdx];
+      if (pair) isHome = pair.home === playerNationIdx();
+    }
+    return { type: 'nt', label: info.label, round: ev.round != null ? ev.round : ev.idx, isHome, oppId: null, oppName: info.name, oppRating: clamp(round1(info.rating + difficultyMod().ratingDelta), 30, 99) };
   }
   return null;
 }
 
 function fixtureTeamsHtml(fx) {
   const my = myClub();
-  const myName = fx.type === 'nt' ? 'Россия' : my.name;
-  const myBadge = fx.type === 'nt' ? nationBadge('Россия', 44) : crestHtml(my, 44);
+  const myNation = nationName(playerNationIdx());
+  const myName = fx.type === 'nt' ? myNation : my.name;
+  const myBadge = fx.type === 'nt' ? nationBadge(myNation, 44) : crestHtml(my, 44);
   const oppBadge = fx.type === 'nt' ? nationBadge(fx.oppName, 44) : crestHtml(clubInfo(fx.oppId), 44);
   const me = { badge: myBadge, name: myName, sub: fx.isHome ? 'вы · хозяева' : 'вы · гости' };
   const opp = { badge: oppBadge, name: fx.oppName, sub: fx.isHome ? 'гости' : 'хозяева' };
@@ -1969,6 +2671,7 @@ function seasonSummaryHtml() {
     </div>
     <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
       <button type="button" class="btn btn-primary" data-action="start-new-season">Начать сезон ${S.seasonNumber + 1}</button>
+      ${Array.isArray(s.winners) && s.winners.length ? '<button type="button" class="btn btn-ghost" data-action="show-season-winners">Кто что выиграл</button>' : ''}
       <span class="tiny">Завершить карьеру можно на вкладке «Карьера»</span>
     </div>
   </div></div>`;
@@ -2214,6 +2917,75 @@ function buildCupHtml() {
   return roundsHtml ? `<div class="cup-rounds">${roundsHtml}</div>` : '<p class="muted small">Кубок ещё не начался.</p>';
 }
 
+function ensureWorldViewSelection() {
+  if (!S || !S.world) return null;
+  const countries = WORLD_COUNTRIES.filter((c) => worldLeaguesForCountry(c.idx).length);
+  if (!countries.length) return null;
+  if (WORLD_VIEW_COUNTRY == null || !countries.some((c) => c.idx === WORLD_VIEW_COUNTRY)) {
+    WORLD_VIEW_COUNTRY = countries.some((c) => c.idx === S.country.idx) ? S.country.idx : countries[0].idx;
+  }
+  const leagues = worldLeaguesForCountry(WORLD_VIEW_COUNTRY);
+  if (!WORLD_VIEW_LEAGUE || !leagues.some((l) => l.id === WORLD_VIEW_LEAGUE)) {
+    WORLD_VIEW_LEAGUE = leagues[0].id;
+  }
+  return { countries, leagues, league: S.world.leagues[WORLD_VIEW_LEAGUE] };
+}
+
+function buildWorldTableView() {
+  if (!S || !S.world) return '';
+  const sel = ensureWorldViewSelection();
+  if (!sel) return '';
+  const wl = sel.league;
+  const countryOpts = sel.countries.map((c) => `<option value="${c.idx}" ${c.idx === WORLD_VIEW_COUNTRY ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+  const leagueOpts = sel.leagues.map((l) => `<option value="${l.id}" ${l.id === WORLD_VIEW_LEAGUE ? 'selected' : ''}>${esc(l.name)} · ${l.ids.length} кл.</option>`).join('');
+  const rows = sortedWorldTable(wl.id).map((r, i) => `<tr>
+    <td class="num"><b>${i + 1}</b></td>
+    <td><div style="display:flex;align-items:center;gap:8px">${crestHtml(clubInfo(r.id), 22)}<b>${esc(r.name)}</b></div></td>
+    <td class="num">${r.played}</td>
+    <td class="num">${r.w}</td>
+    <td class="num">${r.d}</td>
+    <td class="num">${r.l}</td>
+    <td class="num">${r.gf}</td>
+    <td class="num">${r.ga}</td>
+    <td class="num">${r.gd > 0 ? '+' : ''}${r.gd}</td>
+    <td class="num"><b>${r.pts}</b></td>
+  </tr>`).join('');
+  const leagueCount = Object.keys(S.world.leagues).length;
+  const teamCount = Object.values(S.world.leagues).reduce((sum, l) => sum + l.ids.length, 0);
+  const cupText = wl.cupWinner
+    ? `<b>${esc((clubInfo(wl.cupWinner) || {}).name || '—')}</b>`
+    : 'ещё не завершён';
+  return `<div class="card" style="margin-top:16px">
+    <div style="display:flex;justify-content:space-between;gap:14px;align-items:flex-end;flex-wrap:wrap">
+      <div>
+        <h3 style="margin-bottom:2px">Другие лиги мира</h3>
+        <div class="tiny">${leagueCount} лиг · ${teamCount} клубов в фоновой симуляции</div>
+      </div>
+      <div class="start-select-row" style="flex:1 1 420px;max-width:640px">
+        <div class="coach-input-wrap">
+          <label for="world-country-select">Страна</label>
+          <select id="world-country-select" class="start-select">${countryOpts}</select>
+        </div>
+        <div class="coach-input-wrap">
+          <label for="world-league-select">Дивизион</label>
+          <select id="world-league-select" class="start-select">${leagueOpts}</select>
+        </div>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px">
+      <div class="small muted"><b>${esc(wl.name)}</b> · ${esc(WORLD_COUNTRIES[wl.c]?.name || '')} · тур ${wl.round} из ${wl.total}</div>
+      <div class="tiny">Кубок дивизиона: ${cupText}</div>
+    </div>
+    <div style="overflow-x:auto;margin-top:8px">
+      <table class="table">
+        <thead><tr><th>#</th><th>Клуб</th><th style="text-align:center">И</th><th style="text-align:center">В</th><th style="text-align:center">Н</th><th style="text-align:center">П</th><th style="text-align:center">ГЗ</th><th style="text-align:center">ГП</th><th style="text-align:center">РГ</th><th style="text-align:center">О</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="tiny" style="margin-top:8px">Фоновая симуляция обновляется после каждого вашего тура: все остальные дивизионы мира, их таблицы и Кубки дивизионов.</div>
+  </div>`;
+}
+
 function buildTableView() {
   const table = sortedTable();
   const rows = table.map((c, i) => {
@@ -2242,10 +3014,121 @@ function buildTableView() {
       </table>
       <div class="tiny" style="margin-top:10px">${S.season.leagueIdx < S.leagues.length - 1 ? '1-е место — чемпион и повышение в классе' : '1-е место — чемпион'} · ${S.season.leagueIdx > 0 ? `<b>${sortedTable().length}</b>-е место — понижение` : 'понижения из низшего дивизиона нет'}. Кубок — отдельный турнир внутри лиги.</div>
     </div>
+    ${buildWorldTableView()}
     <div class="card" style="margin-top:16px">
       <h3>Кубок · сетка</h3>
       ${buildCupHtml()}
     </div>`;
+}
+
+/* ---------- 4.4a. Международные турниры ---------- */
+
+function intlClubPairHtml(pair) {
+  const home = clubInfo(pair.home);
+  const away = clubInfo(pair.away);
+  const me = pair.home === myClubId() || pair.away === myClubId();
+  let sc = '—';
+  if (pair.played) {
+    sc = `${pair.hs}:${pair.as}`;
+    if (pair.hs === pair.as) sc += ` <span class="tiny">пен. ${pair.pensH}:${pair.pensA}</span>`;
+  }
+  return `<div class="cup-pair ${me ? 'me-row' : ''}">
+    <span class="nm home ${pair.played && pair.winner === pair.home ? 'won' : ''}">${esc(home ? home.name : pair.home)}</span>
+    <span class="sc">${sc}</span>
+    <span class="nm away ${pair.played && pair.winner === pair.away ? 'won' : ''}">${esc(away ? away.name : pair.away)}</span>
+  </div>`;
+}
+
+function intlNatPairHtml(pair, tour) {
+  const home = nationName(pair.home);
+  const away = nationName(pair.away);
+  const me = tour && tour.playerIn && (pair.home === playerNationIdx() || pair.away === playerNationIdx());
+  let sc = '—';
+  if (pair.played) {
+    sc = `${pair.hs}:${pair.as}`;
+    if (pair.hs === pair.as) sc += ` <span class="tiny">пен. ${pair.pensH}:${pair.pensA}</span>`;
+  }
+  return `<div class="cup-pair ${me ? 'me-row' : ''}">
+    <span class="nm home ${pair.played && pair.winner === pair.home ? 'won' : ''}">${esc(home)}</span>
+    <span class="sc">${sc}</span>
+    <span class="nm away ${pair.played && pair.winner === pair.away ? 'won' : ''}">${esc(away)}</span>
+  </div>`;
+}
+
+function tournamentRoundsHtml(tour, pairHtml) {
+  const rounds = (tour.rounds || []).map((rd) => {
+    if (!rd.pairs || !rd.pairs.length) return '';
+    const body = rd.pairs.map((pair) => pairHtml(pair, tour)).join('');
+    return `<div class="cup-round"><h4>${esc(rd.name)}${rd.done ? ' · завершён' : ''}</h4>${body}</div>`;
+  }).join('');
+  return rounds ? `<div class="cup-rounds">${rounds}</div>` : '<p class="muted small">Сетка ещё не сформирована.</p>';
+}
+
+function buildTournamentsView() {
+  if (!S || !S.world) return '';
+  const intl = S.world.intl || {};
+  const clubComps = ['ucl', 'uel', 'uecl', 'libertadores'].map((id) => intl[id]).filter(Boolean);
+  const natInfo = S.world.nationals || { year: S.year, comps: {} };
+  const natComps = Object.values(natInfo.comps || {});
+
+  const clubCards = clubComps.length ? clubComps.map((comp) => {
+    const w = comp.winner ? clubInfo(comp.winner) : null;
+    const r = comp.runnerUp != null ? clubInfo(comp.runnerUp) : null;
+    const state = w
+      ? `<span class="badge gold">Победитель: ${esc(w.name)}</span>`
+      : `<span class="badge blue">Этап ${Math.min(comp.roundsDone + 1, comp.totalRounds)} из ${comp.totalRounds}</span>`;
+    const sub = w && r ? `Финалист: ${esc(r.name)}` : (comp.region === 'CONMEBOL' ? 'Южная Америка' : 'Европа');
+    return `<div class="card tournament-card">
+      <div class="tournament-head"><h3 style="margin:0">${esc(comp.name)}</h3>${state}</div>
+      <div class="tiny" style="margin:4px 0 10px">${sub}</div>
+      ${tournamentRoundsHtml(comp, intlClubPairHtml)}
+    </div>`;
+  }).join('') : '<div class="card"><p class="muted small">Международные клубные турниры ещё не созданы.</p></div>';
+
+  const natCards = natComps.length ? natComps.map((tour) => {
+    const w = tour.winner != null ? nationName(tour.winner) : null;
+    const r = tour.runnerUp != null ? nationName(tour.runnerUp) : null;
+    const state = w
+      ? `<span class="badge gold">Победитель: ${esc(w)}</span>`
+      : `<span class="badge purple">Идёт турнир</span>`;
+    const playerBadge = tour.playerIn ? '<span class="badge green">Ваша сборная</span>' : '';
+    const sub = w && r
+      ? `Финалист: ${esc(r)} · сборных: ${tour.teams.length}`
+      : `Раунд ${Math.min(tour.roundsDone + 1, tour.totalRounds)} из ${tour.totalRounds} · сборных: ${tour.teams.length}`;
+    return `<div class="card tournament-card">
+      <div class="tournament-head"><h3 style="margin:0">${esc(tour.name)} ${tour.year || ''}</h3><div style="display:flex;gap:6px;flex-wrap:wrap">${playerBadge}${state}</div></div>
+      <div class="tiny" style="margin:4px 0 10px">${sub}</div>
+      ${tournamentRoundsHtml(tour, intlNatPairHtml)}
+    </div>`;
+  }).join('') : (() => {
+    const upcoming = [];
+    for (let y = S.year + 1; y <= S.year + 12 && upcoming.length < 4; y++) {
+      if (isWorldCupYear(y)) upcoming.push(`ЧМ-${y}`);
+      if (isEuroYear(y)) upcoming.push(`ЧЕ-${y}`);
+    }
+    return `<div class="card"><p class="tournament-empty">В сезоне ${S.seasonNumber} (${S.year}) турниров сборных нет.${upcoming.length ? '<br>Ближайшие: <b>' + upcoming.map(esc).join(', ') + '</b>.' : ''}</p></div>`;
+  })();
+
+  const hist = Array.isArray(S.tournamentHistory) ? S.tournamentHistory : [];
+  const histHtml = hist.length ? `<div class="card" style="margin-top:16px">
+    <h3>Прошлые сезоны · кто что выиграл</h3>
+    ${hist.slice(0, 3).map((entry) => `<div class="history-season">
+      <b>Сезон ${entry.season} (${entry.year})</b>
+      <div class="winner-badges">${(entry.winners || []).map((w) => `<span class="badge ${w.group === 'Турниры сборных' ? 'purple' : w.group === 'Международные клубные турниры' ? 'gold' : 'blue'}">${esc(w.title || w.comp)}: ${esc(w.winner)}</span>`).join(' ')}</div>
+    </div>`).join('')}
+  </div>` : '';
+
+  return `<div class="view-head"><h1>Турниры</h1><span class="sub">Международные клубные турниры и сборные · сезон ${S.seasonNumber} (${S.year})</span></div>
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap">
+        <div><h3 style="margin:0">Международные клубные турниры</h3><div class="tiny" style="margin-top:3px">Лига чемпионов, Лига Европы, Лига конференций и Копа Либертадорес обновляются по ходу сезона.</div></div>
+        <div class="tiny">Сезон ${S.seasonNumber} · ${S.year}</div>
+      </div>
+    </div>
+    <div class="grid cols-2">${clubCards}</div>
+    <div class="view-head" style="margin-top:26px"><h2 style="margin:0;font-size:20px">Турниры сборных</h2><span class="sub">${S.year}</span></div>
+    <div class="grid cols-2">${natCards}</div>
+    ${histHtml}`;
 }
 
 /* ---------- 4.5. Календарь ---------- */
@@ -2260,13 +3143,15 @@ function eventResultHtml(ev) {
   const isNt = ev.type === 'nt';
   const my = isNt ? res.hs : (res.isHome ? res.hs : res.as);
   const opp = isNt ? res.as : (res.isHome ? res.as : res.hs);
-  const cls = my > opp ? 'won' : my < opp ? 'lost' : 'draw';
-  let html = `<div class="res ${cls}">${res.hs}:${res.as}</div>`;
+  let cls = my > opp ? 'won' : my < opp ? 'lost' : 'draw';
+  if (isNt && res.win != null) cls = res.win ? 'won' : 'lost';
+  const pen = isNt && res.pensH != null ? ` <span class="tiny">пен. ${res.pensH}:${res.pensA}</span>` : '';
+  let html = `<div class="res ${cls}">${res.hs}:${res.as}${pen}</div>`;
   const bits = [];
   if (res.myGoals) bits.push(`голы: ${res.myGoals}`);
   if (res.myAssists) bits.push(`пасы: ${res.myAssists}`);
   if (res.rating != null) bits.push(`оценка ${res.rating}`);
-  bits.push(isNt ? 'сборная' : res.isHome ? 'дома' : 'в гостях');
+  bits.push(isNt ? (ev.tournament && res.win === false ? 'сборная · вылет' : 'сборная') : res.isHome ? 'дома' : 'в гостях');
   html += `<div class="st">${bits.join(' · ')}</div>`;
   return html;
 }
@@ -2311,9 +3196,9 @@ function buildCalendarView() {
         resHtml = rd.done ? `<div class="st">вне турнира</div>` : '';
       }
     } else if (ev.type === 'nt') {
-      const opp = season.ntOpponents[ev.idx] || 'соперник';
-      rndHtml = `<b>РФ</b><span>Сборная</span>`;
-      fixtureHtml = `<b>Россия — ${esc(opp)}</b><small>Товарищеский матч сборной</small>`;
+      const info = nationalEventInfo(ev);
+      rndHtml = `<b>СБ</b><span>Сборная</span>`;
+      fixtureHtml = `<b>${esc(nationName(playerNationIdx()))} — ${esc(info.name)}</b><small>${esc(ev.tournament ? info.label : 'Товарищеский матч сборной')}</small>`;
       resHtml = eventResultHtml(ev);
     }
 
@@ -2485,6 +3370,18 @@ function matchPower() {
   const lvl = MV.playerLvl;
   const grp = posInfo(S.player.pos).group;
   const diff = difficultyMod();
+  if (MV.type === 'nt') {
+    const myNat = clamp(lerp(nationRating(playerNationIdx()), lvl, 0.35), 40, 99);
+    const opp = clamp(Number(MV.oppRating) || 76, 40, 99);
+    let myAtk = myNat + 3, myDef = myNat + 2;
+    const oppAtk = opp + 3, oppDef = opp + 2;
+    if (grp === 'FWD' || grp === 'MID') myAtk += 2.5;
+    if (grp === 'GK' || grp === 'DEF') myDef += 2.5;
+    return {
+      homeAtk: clamp(myAtk, 40, 99), homeDef: clamp(myDef, 40, 99),
+      awayAtk: clamp(oppAtk, 40, 99), awayDef: clamp(oppDef, 40, 99),
+    };
+  }
   const clubAtk = (id) => {
     if (!id) return clamp(76 + diff.ratingDelta, 30, 99);
     let base = matchClubRating(id);
@@ -2523,11 +3420,11 @@ function matchStatsHtml() {
 
 function buildMatchView() {
   if (!MV) return '<div class="card"><p class="muted">Матч ещё не начался.</p></div>';
-  const homeTeam = MV.type === 'nt' ? { name: 'Россия', badge: nationBadge('Россия', 44) } : { name: clubInfo(MV.home).name, badge: crestHtml(clubInfo(MV.home), 44) };
+  const homeTeam = MV.type === 'nt' ? { name: nationName(playerNationIdx()), badge: nationBadge(nationName(playerNationIdx()), 44) } : { name: clubInfo(MV.home).name, badge: crestHtml(clubInfo(MV.home), 44) };
   const awayTeam = MV.type === 'nt' ? { name: MV.oppName, badge: nationBadge(MV.oppName, 44) } : { name: clubInfo(MV.away).name, badge: crestHtml(clubInfo(MV.away), 44) };
   const label = MV.type === 'league' ? `Тур ${MV.round + 1} · ${esc(S.season.leagueName)}`
     : MV.type === 'cup' ? `Кубок · ${esc(S.season.cup.rounds[MV.round].name)}`
-    : `Сборная России · товарищеский матч`;
+    : (MV.nationalLabel || `Сборная ${nationName(playerNationIdx())} · товарищеский матч`);
   const minuteText = MV.finished ? 'Финал' : MV.minute === 0 ? 'Старт' : MV.minute === 45 ? 'Перерыв' : MV.minute + "'";
   const minuteCls = MV.finished ? 'finished' : MV.minute === 45 ? 'halftime' : '';
   const dis = MV.finished ? 'disabled' : '';
@@ -2546,7 +3443,15 @@ function buildMatchView() {
     const cls = MV.won ? 'green' : MV.drew ? 'gold' : 'red';
     let resultText = MV.won ? 'Победа!' : MV.drew ? 'Ничья' : 'Поражение';
     if (MV.type === 'cup') resultText = MV.won ? 'Выход в следующий раунд!' : 'Вылет из Кубка';
-    if (MV.type === 'nt') resultText = MV.won ? 'Победа сборной!' : MV.drew ? 'Ничья в товарищеском матче' : 'Поражение сборной';
+    if (MV.type === 'nt') {
+      if (MV.knockout) {
+        resultText = MV.won
+          ? (MV.stageName === 'Финал' ? 'Победа в турнире!' : 'Выход в следующий раунд!')
+          : 'Вылет из турнира';
+      } else {
+        resultText = MV.won ? 'Победа сборной!' : MV.drew ? 'Ничья в товарищеском матче' : 'Поражение сборной';
+      }
+    }
     const penText = MV.pens ? `<div class="small muted">Серия пенальти: ${MV.pens.pensH}:${MV.pens.pensA}</div>` : '';
     const motm = MV.motm ? '<span class="badge gold">Лучший игрок матча</span>' : '';
     resultHtml = `<div class="card tight" style="margin-top:14px">
@@ -2570,12 +3475,12 @@ function buildMatchView() {
         <span class="badge ${MV.finished ? '' : 'green'}">${MV.finished ? 'Матч завершён' : 'Идёт матч'}</span>
       </div>
       <div class="fixture-teams">
-        <div class="team-side">${homeTeam.badge}<div><b>${esc(homeTeam.name)}</b><small>${MV.home === myClubId() || MV.type === 'nt' ? 'вы' : 'хозяева'}</small></div></div>
+        <div class="team-side">${homeTeam.badge}<div><b>${esc(homeTeam.name)}</b><small>${MV.type === 'nt' ? (MV.isHome ? 'вы · дома' : 'вы · гости') : (MV.home === myClubId() ? 'вы' : 'хозяева')}</small></div></div>
         <div class="score-box">
           <div class="score num" id="match-score">${MV.homeScore} : ${MV.awayScore}</div>
           <span class="minute ${minuteCls}" id="match-minute">${minuteText}</span>
         </div>
-        <div class="team-side away">${awayTeam.badge}<div><b>${esc(awayTeam.name)}</b><small>${MV.away === myClubId() ? 'вы' : MV.type === 'nt' ? 'соперник' : 'гости'}</small></div></div>
+        <div class="team-side away">${awayTeam.badge}<div><b>${esc(awayTeam.name)}</b><small>${MV.type === 'nt' ? (MV.isHome ? 'соперник · гости' : 'соперник · хозяева') : (MV.away === myClubId() ? 'вы' : 'гости')}</small></div></div>
       </div>
       ${controls}
       <div class="live-strip" id="match-stats">${matchStatsHtml()}</div>
@@ -2667,6 +3572,7 @@ function beginNextMatch() {
         S.season.eventIndex++;
         S.player.injury = Math.max(0, S.player.injury - 1);
         S.player.fitness = clamp(S.player.fitness + 10, 0, 100);
+        syncWorldProgression();
         save();
         continue;
       }
@@ -2682,6 +3588,13 @@ function beginNextMatch() {
         continue;
       }
     }
+    if (S.player.injury > 0) {
+      skipEvent(ev);
+      if (S.season.eventIndex >= S.season.events.length) { endSeason(); return; }
+      toast('Матч пропущен — лечение', 'ok');
+      render();
+      return;
+    }
     break;
   }
   const ev = curEvent();
@@ -2694,6 +3607,7 @@ function startMatchForEvent(ev) {
   const myId = myClubId();
   const diff = difficultyMod();
   let homeId, awayId, oppName, oppRating, isHome, kind, round, idx;
+  let nationalLabel = '', stageName = '', tournamentName = '', knockout = false;
 
   if (ev.type === 'league') {
     const f = S.season.schedule[ev.round].find((x) => x[0] === myId || x[1] === myId);
@@ -2710,15 +3624,28 @@ function startMatchForEvent(ev) {
     oppName = clubInfo(oppId).name; oppRating = effectiveOpponentRating(oppId);
     isHome = homeId === myId; kind = 'cup'; round = ev.round;
   } else {
+    const info = nationalEventInfo(ev);
     homeId = myId; awayId = null;
-    oppName = S.season.ntOpponents[ev.idx] || 'соперник'; oppRating = clamp(round1(76 + diff.ratingDelta), 30, 99);
-    isHome = true; kind = 'nt'; round = ev.idx; idx = ev.idx;
+    oppName = info.name;
+    oppRating = clamp(round1(info.rating + diff.ratingDelta), 30, 99);
+    isHome = true;
+    if (ev.tournament && S.world && S.world.nationals) {
+      const tour = S.world.nationals.comps && S.world.nationals.comps[ev.tournament];
+      const pair = tour && tour.rounds[ev.round] && tour.rounds[ev.round].pairs[ev.pairIdx];
+      if (pair) isHome = pair.home === playerNationIdx();
+      tournamentName = ev.tournamentName || (tour && tour.name) || '';
+      stageName = ev.stageName || '';
+      knockout = true;
+    }
+    nationalLabel = info.label;
+    kind = 'nt'; round = ev.round != null ? ev.round : ev.idx; idx = ev.idx;
   }
 
   const startScore = clamp(Math.round(p.ovr + rnd(-2, 2)), 46, 93);
   MV = {
     type: kind, round, idx, eventRef: ev,
     home: homeId, away: awayId, oppName, oppRating, isHome,
+    nationalLabel, stageName, tournamentName, knockout,
     oppSquad: makeOpponentSquad(oppRating),
     minute: 0, speed: 1, finished: false, silent: false,
     homeScore: 0, awayScore: 0,
@@ -3168,8 +4095,21 @@ function finalizeMatch() {
     }
     pair.played = true;
     m.won = pair.winner === myId; m.drew = false;
+  } else if (m.type === 'nt') {
+    if (ev && ev.tournament) {
+      resolveNationalPlayerMatch(ev, m);
+    } else {
+      m.won = myG > oppG; m.drew = myG === oppG;
+    }
   } else {
     m.won = myG > oppG; m.drew = myG === oppG;
+  }
+
+  if (m.type === 'nt' && m.knockout && m.won && m.stageName === 'Финал') {
+    const title = `${m.tournamentName || 'Турнир сборных'} — победитель`;
+    if (!S.honours.some((h) => h.season === S.seasonNumber && h.title === title)) {
+      S.honours.push({ season: S.seasonNumber, title, kind: 'trophy' });
+    }
   }
 
   // оценка игрока: старт 6.0 + бонусы за голы/пасы/победу и штрафы из perf
@@ -3188,6 +4128,7 @@ function finalizeMatch() {
     hs: m.homeScore, as: m.awayScore, myGoals: m.myGoals, myAssists: m.myAssists,
     rating, win: m.won, draw: m.drew, oppName: m.oppName, isHome: m.isHome, motm: m.motm,
   };
+  if (m.pens) { ev.result.pensH = m.pens.pensH; ev.result.pensA = m.pens.pensA; }
 
   // статистика
   p.seasonStats.apps++; p.seasonStats.goals += m.myGoals; p.seasonStats.assists += m.myAssists;
@@ -3228,12 +4169,25 @@ function finalizeMatch() {
   } else if (m.type === 'cup') {
     if (m.won) addNews(`Кубок: «${myClub().name}» проходит дальше, обыграв «${m.oppName}» — ${scoreText}.`, 'ok');
     else addNews(`Кубок: «${myClub().name}» выбывает — поражение от «${m.oppName}» ${scoreText}.`, 'warn');
-  } else {
-    addNews(`Сборная России: ${m.won ? 'победа' : m.drew ? 'ничья' : 'поражение'} над соперником из ${m.oppName} — ${scoreText}${m.myGoals ? `, ${p.name} отличился.` : '.'}`, m.won ? 'ok' : 'info');
+  } else if (m.type === 'nt') {
+    const natLabel = `Сборная ${nationName(playerNationIdx())}`;
+    if (m.knockout) {
+      const tour = m.tournamentName || 'Турнир сборных';
+      const stage = m.stageName ? ` · ${m.stageName}` : '';
+      if (m.won) {
+        const champ = m.stageName === 'Финал';
+        addNews(`${natLabel}: ${champ ? `победа в турнире «${tour}»!` : `выход в следующий раунд турнира «${tour}»`} · победа над соперником (${m.oppName}) — ${scoreText}${m.myGoals ? `, ${p.name} отличился.` : '.'}`, champ ? 'trophy' : 'ok');
+      } else {
+        addNews(`${natLabel} выбывает из турнира «${tour}»${stage} — поражение от ${m.oppName} ${scoreText}.`, 'warn');
+      }
+    } else {
+      addNews(`${natLabel}: ${m.won ? 'победа' : m.drew ? 'ничья' : 'поражение'} в товарищеском матче с соперником (${m.oppName}) — ${scoreText}${m.myGoals ? `, ${p.name} отличился.` : '.'}`, m.won ? 'ok' : 'info');
+    }
   }
   if (m.motm) addNews(`${p.name} — лучший игрок матча с «${m.oppName}» (оценка ${rating}).`, 'award');
 
   S.season.eventIndex++;
+  if (m.type === 'league') syncWorldProgression();
   save();
 }
 
@@ -3386,6 +4340,34 @@ function submitNegotiation() {
   save(); render();
 }
 
+function openSeasonWinnersModal() {
+  if (!S) return;
+  const winners = S.lastSummary && Array.isArray(S.lastSummary.winners) && S.lastSummary.winners.length
+    ? S.lastSummary.winners
+    : collectSeasonWinners();
+  if (!winners.length) return;
+  const groups = [];
+  for (const w of winners) {
+    let g = groups.find((x) => x.name === w.group);
+    if (!g) { g = { name: w.group, items: [] }; groups.push(g); }
+    g.items.push(w);
+  }
+  const body = groups.map((g) => `<div class="winner-group">
+    <div class="winner-group-title">${esc(g.name)}</div>
+    ${g.items.map((w) => `<div class="winner-row">
+      <span><b>${esc(w.comp)}</b>${w.title && w.title !== w.comp ? `<small>${esc(w.title)}</small>` : ''}</span>
+      <span style="text-align:right"><b class="gold">${esc(w.winner)}</b>${w.detail ? `<small>${esc(w.detail)}</small>` : ''}</span>
+    </div>`).join('')}
+  </div>`).join('');
+  const title = `Сезон ${S.seasonNumber}${S.year ? ' (' + S.year + ')' : ''}: кто что выиграл`;
+  openModal(`<div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Закрыть">✕</button></div>
+    <div class="modal-body">
+      <div class="hint">Итоги чемпионата, Кубка страны, международных клубных турниров и турниров сборных.</div>
+      ${body}
+      <div class="modal-actions"><button type="button" class="btn btn-primary" data-action="close-modal">Продолжить</button></div>
+    </div>`);
+}
+
 function openRetireConfirm() {
   openModal(`<div class="modal-head"><h2>Завершить карьеру?</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Закрыть">✕</button></div>
     <div class="modal-body">
@@ -3435,10 +4417,10 @@ function handleAction(action, d) {
     case 'view-retired': renderRetired(); break;
     case 'ask-new-career': openNewCareerConfirm(); break;
     case 'confirm-new-career':
-      S = null; MV = null; wipeSave(); ENTERED = false; VIEW = 'home'; SELECTED_DIFFICULTY = 'normal'; closeModal(); render();
+      S = null; MV = null; wipeSave(); ENTERED = false; VIEW = 'home'; SELECTED_DIFFICULTY = 'normal'; SELECTED_NATION = null; closeModal(); render();
       break;
     case 'go-new-career':
-      S = null; MV = null; wipeSave(); ENTERED = false; VIEW = 'home'; SELECTED_DIFFICULTY = 'normal'; closeModal(); render();
+      S = null; MV = null; wipeSave(); ENTERED = false; VIEW = 'home'; SELECTED_DIFFICULTY = 'normal'; SELECTED_NATION = null; closeModal(); render();
       break;
     case 'to-menu':
       if (MV && !MV.finished) { toast('Сначала завершите матч', 'err'); break; }
@@ -3485,6 +4467,7 @@ function handleAction(action, d) {
       break;
     }
     case 'start-new-season': startNewSeason(); break;
+    case 'show-season-winners': openSeasonWinnersModal(); break;
     case 'ask-retire': openRetireConfirm(); break;
     case 'confirm-retire': closeModal(); retireCareer(); break;
     case 'toggle-sound': SOUND_ON = !SOUND_ON; soundClick(); render(); break;
@@ -3521,6 +4504,16 @@ document.addEventListener('change', (e) => {
     SELECTED_LEAGUE = Number(t.value) || 0;
     SELECTED_CLUB = null;
     renderStartScreen();
+  } else if (t.id === 'nation-select') {
+    SELECTED_NATION = clamp(Number(t.value) || 0, 0, Math.max(0, WORLD_COUNTRIES.length - 1));
+    renderStartScreen();
+  } else if (t.id === 'world-country-select') {
+    WORLD_VIEW_COUNTRY = Number(t.value);
+    WORLD_VIEW_LEAGUE = null;
+    render();
+  } else if (t.id === 'world-league-select') {
+    WORLD_VIEW_LEAGUE = t.value;
+    render();
   }
 });
 

@@ -338,6 +338,7 @@ input[type="text"]:focus { border-color: var(--green); outline: none; box-shadow
 .start-controls .grow { flex: 1; min-width: 240px; }
 .start-note { margin-top: 14px; }
 .start-select-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 14px; max-width: 760px; }
+.start-select-row.three { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 1000px; }
 .start-select {
   width: 100%;
   padding: 12px 14px;
@@ -515,6 +516,21 @@ input[type="text"]:focus { border-color: var(--green); outline: none; box-shadow
 .cup-pair .won { color: var(--green); font-weight: 800; }
 .cup-pair.me-row { background: rgba(52, 211, 153, 0.06); border-radius: 10px; padding: 4px 6px; }
 
+/* ---------- международные турниры и итоги сезона ---------- */
+.tournament-card { min-width: 0; }
+.tournament-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.tournament-empty { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+.winner-group { margin-top: 12px; }
+.winner-group-title { margin-bottom: 4px; font-size: 11px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--gold); font-weight: 800; }
+.winner-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+.winner-row:last-child { border-bottom: none; }
+.winner-row b { display: block; }
+.winner-row small { display: block; margin-top: 2px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.history-season { padding: 9px 0; border-bottom: 1px dashed var(--line); font-size: 12px; }
+.history-season:last-child { border-bottom: none; }
+.history-season > b { display: block; margin-bottom: 6px; }
+.winner-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+
 /* ---------- итоги сезона / предложения ---------- */
 .season-result { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0; }
 .season-result .cell { background: rgba(255, 255, 255, 0.035); border: 1px solid var(--line); border-radius: var(--radius-s); padding: 12px; text-align: center; }
@@ -598,7 +614,7 @@ input[type="text"]:focus { border-color: var(--green); outline: none; box-shadow
   .growth-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .start-select-row { grid-template-columns: 1fr; }
+  .start-select-row, .start-select-row.three { grid-template-columns: 1fr; }
   .offer-card .offer-actions { width: 100%; }
   .neg-row { align-items: flex-start; flex-direction: column; }
   .neg-ctrl { width: 100%; justify-content: space-between; }
